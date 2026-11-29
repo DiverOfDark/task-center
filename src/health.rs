@@ -119,7 +119,7 @@ fn hours(h: u64) -> String {
 
 /// SMART reports Kelvin; 0 means unknown
 fn kelvin(k: f64) -> Option<f64> {
-    (k > 200.0).then(|| k - 273.15)
+    (k > 200.0).then_some(k - 273.15)
 }
 
 fn nvme_health(d: Nvme, source: &'static str) -> DiskHealth {

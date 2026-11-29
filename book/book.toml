@@ -1,0 +1,18 @@
+[book]
+title = "Task Center"
+description = "A task manager for the Linux desktop, written in Rust: live graphs, apps and containers, systemd services, drive health."
+authors = ["Kirill Orlov"]
+language = "en"
+src = "src"
+
+[output.html]
+default-theme = "coal"
+preferred-dark-theme = "coal"
+additional-css = ["theme/task-center.css"]
+git-repository-url = "https://github.com/DiverOfDark/task-center"
+edit-url-template = "https://github.com/DiverOfDark/task-center/edit/main/book/{path}"
+site-url = "/task-center/"
+no-section-label = true
+
+[output.html.search]
+enable = true

@@ -673,7 +673,9 @@ impl TaskCenter {
         if self.shot_requested {
             return;
         }
-        if self.started.elapsed() < Duration::from_secs(5) {
+        // TASK_CENTER_SHOT_AFTER=<seconds>: wait longer, so the graphs have some history
+        let wait = std::env::var("TASK_CENTER_SHOT_AFTER").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+        if self.started.elapsed() < Duration::from_secs(wait) {
             ctx.request_repaint_after(Duration::from_millis(200));
             return;
         }

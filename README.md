@@ -2,6 +2,11 @@
 
 A task manager for the Linux desktop, written in Rust (egui).
 
+Website and documentation: https://diverofdark.github.io/task-center/ (source in `book/`, an
+[mdBook](https://rust-lang.github.io/mdBook/)).
+
+![Task Center: the CPU page with a graph for each logical processor](book/src/img/cpu.jpg)
+
 - **Performance**: live graphs for the processor (overall or each logical
   processor), memory and swap, every disk, every network card, every graphics
   card (NVIDIA through `nvidia-smi`, AMD/Intel through the kernel), fans and
@@ -20,6 +25,11 @@ A task manager for the Linux desktop, written in Rust (egui).
 - **Services**: system and user systemd services with their state, process,
   CPU and memory. Start, stop and restart them (the desktop asks for your
   password when needed) and see their details and recent log.
+
+<p>
+<img src="book/src/img/apps.jpg" width="49%" alt="Apps tab: desktop apps, Flatpaks, AppImages and containers">
+<img src="book/src/img/disk.jpg" width="49%" alt="A disk with its SMART health">
+</p>
 
 ## Install
 

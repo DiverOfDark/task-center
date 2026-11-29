@@ -632,7 +632,7 @@ impl Perf {
                 st.big(
                     "Memory usage",
                     match (g.mem_used, g.mem_total) {
-                        (Some(u), Some(t)) => format!("{} / {}", fmt_bytes(u), fmt_bytes(t)),
+                        (Some(u), Some(t)) => used_of_total(u, t),
                         _ => "–".into(),
                     },
                     None,
@@ -868,32 +868,39 @@ impl Stats {
             }
             None => {}
         }
-        egui::Grid::new("big-stats").num_columns(2).spacing([24.0, 14.0]).min_col_width(140.0).show(ui, |ui| {
-            for (i, (title, value, accent)) in self.big.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if let Some((color, dashed)) = accent {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(3.0, 46.0), Sense::hover());
-                        if *dashed {
-                            let mut y = r.top();
-                            while y < r.bottom() {
-                                ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(3.0, 3.0)), 0.0, *color);
-                                y += 6.0;
+        // two columns of fixed width; a value too long for its column wraps instead of
+        // running past the window edge
+        let gap = 20.0;
+        let col_w = ((ui.available_width() - gap) / 2.0).floor();
+        for pair in self.big.chunks(2) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (title, value, accent) in pair {
+                    ui.allocate_ui_with_layout(Vec2::new(col_w, 0.0), Layout::left_to_right(Align::Min), |ui| {
+                        ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if let Some((color, dashed)) = accent {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(3.0, 46.0), Sense::hover());
+                            if *dashed {
+                                let mut y = r.top();
+                                while y < r.bottom() {
+                                    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(r.left(), y), Vec2::new(3.0, 3.0)), 0.0, *color);
+                                    y += 6.0;
+                                }
+                            } else {
+                                ui.painter().rect_filled(r, CornerRadius::same(1), *color);
                             }
-                        } else {
-                            ui.painter().rect_filled(r, CornerRadius::same(1), *color);
                         }
-                    }
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.add(egui::Label::new(RichText::new(title).size(13.5)).extend());
-                        ui.add(egui::Label::new(RichText::new(value).font(FontId::new(20.0, bold()))).extend());
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.add(egui::Label::new(RichText::new(title).size(13.5)).wrap());
+                            ui.add(egui::Label::new(RichText::new(value).font(FontId::new(20.0, bold()))).wrap());
+                        });
                     });
-                });
-                if i % 2 == 1 {
-                    ui.end_row();
                 }
-            }
-        });
+            });
+            ui.add_space(14.0);
+        }
         ui.add_space(18.0);
         kv_rows(ui, self.details.iter().map(|(k, v)| (format!("{k}:"), v.clone())), 0.42);
         let _ = (Stroke::NONE, StrokeKind::Inside);
@@ -992,4 +999,13 @@ fn kv_rows(ui: &mut Ui, rows: impl Iterator<Item = (String, String)>, label_shar
 /// the highest of (name, °C) readings
 fn hottest(temps: &[(String, f64)]) -> Option<f64> {
     temps.iter().map(|t| t.1).reduce(f64::max)
+}
+
+/// "1.45 / 24.0 GiB" (one unit when both share it), else "512 MiB / 24.0 GiB"
+fn used_of_total(used: f64, total: f64) -> String {
+    let (u, t) = (fmt_bytes(used), fmt_bytes(total));
+    match (u.rsplit_once(' '), t.rsplit_once(' ')) {
+        (Some((un, uu)), Some((_, tu))) if uu == tu => format!("{un} / {t}"),
+        _ => format!("{u} / {t}"),
+    }
 }

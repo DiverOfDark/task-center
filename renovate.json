@@ -1,0 +1,20 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>DiverOfDark/renovate-config"
+  ],
+  "customManagers": [
+    {
+      "description": "appimagetool pinned in the AppImage build script (APPIMAGETOOL_VERSION:-X.Y.Z).",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^packaging/build-appimage\\.sh$/"
+      ],
+      "matchStrings": [
+        "APPIMAGETOOL_VERSION:-(?<currentValue>[0-9][0-9.]*)"
+      ],
+      "depNameTemplate": "AppImage/appimagetool",
+      "datasourceTemplate": "github-releases"
+    }
+  ]
+}

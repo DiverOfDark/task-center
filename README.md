@@ -1,0 +1,69 @@
+# Task Center
+
+A task manager for the Linux desktop, written in Rust (egui).
+
+- **Performance**: live graphs for the processor (overall or each logical
+  processor), memory and swap, every disk, every network card, every graphics
+  card (NVIDIA through `nvidia-smi`, AMD/Intel through the kernel), fans and
+  a laptop battery.
+- **Apps**: running apps (grouped by their desktop entries, with their icons),
+  Flatpaks, AppImages, Docker and Podman containers, and all other processes
+  as a tree, with CPU, memory, disk and GPU use. Stop, force stop,
+  suspend/continue, send a signal or show details (right-click or the
+  buttons). Ctrl+F searches.
+- **Services**: system and user systemd services with their state, process,
+  CPU and memory. Start, stop and restart them (the desktop asks for your
+  password when needed) and see their details and recent log.
+
+## Install
+
+Download `Task_Center-x86_64.AppImage` (or `-aarch64`) from the
+[latest release](https://github.com/DiverOfDark/task-center/releases/latest),
+make it executable and run it:
+
+```sh
+chmod +x Task_Center-x86_64.AppImage
+./Task_Center-x86_64.AppImage
+```
+
+On first start it adds itself to your application menu. It needs glibc 2.35
+or newer (Ubuntu 22.04, Debian 12, Fedora 36 and later) and uses the
+system's OpenGL, Wayland and X11 libraries.
+
+## Updates
+
+Task Center checks GitHub for a new release when it starts (turn this off in
+the main menu) and offers to update. The AppImage replaces itself and the
+new version runs after a restart. From a terminal:
+`./Task_Center-x86_64.AppImage --update`. The AppImage also carries
+update information for AppImageUpdate and Gear Lever.
+
+## Stopping other users' processes and containers
+
+- A **container** (Docker or Podman, including Toolbx and Distrobox) is
+  stopped, killed, paused or resumed through its engine (`docker stop`,
+  `podman pause`, …), so rootless containers whose processes run under
+  sub-UIDs work, and restart policies stay right.
+- A process that **belongs to another user** (or a root container) is
+  handled with `sudo`: if you are an administrator (in the `wheel`, `sudo`
+  or `admin` group) Task Center asks for your password and shows the exact
+  command it will run. Without sudo rights it uses `pkexec`, which shows the
+  desktop's own password dialog.
+
+Task Center itself never runs as root; only `kill`, `docker` or `podman` do.
+
+## Build
+
+```sh
+cargo build --release
+./target/release/task-center              # run
+./target/release/task-center --self-test  # check the readers and actions without a window
+packaging/build-appimage.sh               # dist/Task_Center-<arch>.AppImage
+```
+
+Releases are built by GitHub Actions: push a tag `vX.Y.Z` matching the
+version in `Cargo.toml`.
+
+## License
+
+GPL-3.0-or-later

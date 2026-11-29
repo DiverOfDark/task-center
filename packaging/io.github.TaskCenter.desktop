@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Task Center
+GenericName=Task Manager
+Comment=See and control what your computer is doing
+Exec=task-center
+Icon=io.github.TaskCenter
+Terminal=false
+Type=Application
+Categories=System;Monitor;
+Keywords=task;manager;process;cpu;memory;gpu;monitor;service;
+StartupNotify=true
+StartupWMClass=io.github.TaskCenter

@@ -4,6 +4,7 @@ mod actions;
 mod apps;
 mod desktop;
 mod graph;
+mod health;
 mod icons;
 mod perf;
 mod services;
@@ -63,6 +64,8 @@ fn load_settings() -> Settings {
 
 pub struct Ctx {
     pub tx: Sender<Msg>,
+    /// actions still running (stopping a container can take seconds)
+    pub pending: actions::Pending,
     pub egui: egui::Context,
     pub shared: Arc<sys::Shared>,
 }
@@ -135,7 +138,7 @@ impl TaskCenter {
             apps: apps::Apps::new(info.gpus.iter().map(|g| (g.id.clone(), g.name.clone())).collect()),
             services: services::Services::default(),
             info,
-            ctx: Ctx { tx, egui: cc.egui_ctx.clone(), shared: shared.clone() },
+            ctx: Ctx { tx, pending: actions::Pending::default(), egui: cc.egui_ctx.clone(), shared: shared.clone() },
             shared,
             snap: None,
             last_seq: 0,
@@ -415,7 +418,7 @@ impl TaskCenter {
         });
         if submit && !password.is_empty() {
             let (e, password) = self.elevate.take().unwrap();
-            actions::run_elevated(e, password, self.ctx.tx.clone(), self.ctx.waker());
+            actions::run_elevated(e, password, &self.ctx.pending, self.ctx.tx.clone(), self.ctx.waker());
             self.ctx.poke();
         } else if cancel || r.should_close() {
             self.elevate = None;
@@ -551,9 +554,31 @@ impl TaskCenter {
     }
 
     fn toasts_ui(&self, ctx: &egui::Context) {
+        // running actions: a spinner pill at the bottom, the latest message above it
+        let busy = self.ctx.pending.texts();
+        let lift = if busy.is_empty() { 0.0 } else { 52.0 };
+        if let Some(text) = busy.last() {
+            let more = if busy.len() > 1 { format!("  (+{} more)", busy.len() - 1) } else { String::new() };
+            egui::Area::new(egui::Id::unique("busy"))
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
+                .interactable(false)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(ACCENT)
+                        .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(90) })
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::symmetric(18, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(16.0).color(Color32::WHITE));
+                                ui.label(RichText::new(format!("{text}{more}")).color(Color32::WHITE));
+                            });
+                        });
+                });
+        }
         if let Some((text, _)) = self.toasts.last() {
             egui::Area::new(egui::Id::unique("toast"))
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0 - lift))
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::new()
@@ -788,6 +813,10 @@ fn self_test() {
         after.iter().filter(|k| !before.contains(k)).collect::<Vec<_>>());
     p.sync(&reduced);
     println!("hotplug: back to {} after removal", p.device_keys().len());
+    let names: Vec<String> = snap2.info.disks.iter().map(|d| d.name.clone()).collect();
+    for (name, h) in health::read_all(&names) {
+        println!("health {name}: {} {:?}", h.summary(), h.facts);
+    }
     let mut apps = apps::Apps::new(vec![]);
     apps.ingest(&snap2);
     for line in apps.summary() {
@@ -810,8 +839,8 @@ fn self_test() {
         Some((if e.eq_ignore_ascii_case("docker") { "Docker" } else { "Podman" }, id.to_string()))
     }) {
         let (tx, rx) = channel();
-        let t = actions::Target { name: id.clone(), pids: vec![], container: Some((engine, id)) };
-        actions::act(t, libc::SIGTERM, tx, || {});
+        let t = actions::Target { key: String::new(), name: id.clone(), pids: vec![], container: Some((engine, id)) };
+        actions::act(t, libc::SIGTERM, &actions::Pending::default(), tx, || {});
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Msg::Toast(t)) => println!("container stop: {t}"),
             Ok(Msg::NeedPassword(e)) => println!("container stop: needs password for {:?}", e.argv),
@@ -821,7 +850,13 @@ fn self_test() {
     {
         // signal 0 to init only checks permission: it must end in a password request (or work with sudo -n)
         let (tx, rx) = channel();
-        actions::act(actions::Target { name: "systemd".into(), pids: vec![(1, sys::start_ticks(1).unwrap_or(0))], container: None }, 0, tx, || {});
+        actions::act(
+            actions::Target { key: String::new(), name: "systemd".into(), pids: vec![(1, sys::start_ticks(1).unwrap_or(0))], container: None },
+            0,
+            &actions::Pending::default(),
+            tx,
+            || {},
+        );
         match rx.recv_timeout(Duration::from_secs(30)) {
             Ok(Msg::Toast(t)) => println!("root process: {t}"),
             Ok(Msg::NeedPassword(e)) => println!("root process: asks for the sudo password to run {:?}", e.argv),
@@ -830,7 +865,7 @@ fn self_test() {
     }
     println!("latest release: {:?}", update::latest().map(|r| r.version));
     let (tx, rx) = channel();
-    actions::control_service("does-not-exist-xyz.service".into(), true, "StartUnit", tx.clone(), || {});
+    actions::control_service("does-not-exist-xyz.service".into(), true, "StartUnit", &actions::Pending::default(), tx.clone(), || {});
     if let Ok(Msg::Toast(t)) = rx.recv_timeout(Duration::from_secs(10)) {
         println!("service error path: {t}");
     }

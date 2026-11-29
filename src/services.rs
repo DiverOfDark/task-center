@@ -146,7 +146,7 @@ impl Services {
                         (Icon::Play, "Start", "StartUnit", has && !running),
                     ] {
                         if icons::button(ui, icon, label, enabled).clicked() {
-                            actions::control_service(unit.clone(), self.user, method, ctx.tx.clone(), ctx.waker());
+                            actions::control_service(unit.clone(), self.user, method, &ctx.pending, ctx.tx.clone(), ctx.waker());
                             ctx.poke();
                         }
                     }

@@ -410,6 +410,8 @@ pub struct Snapshot {
     pub info: Arc<StaticInfo>,
     /// running Docker and Podman containers (names for the ids found in cgroups)
     pub containers: Arc<Vec<Container>>,
+    /// SMART health of each disk, by kernel name; refreshed about once a minute
+    pub health: Arc<HashMap<String, crate::health::DiskHealth>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -426,6 +428,7 @@ pub struct Shared {
     pub interval_ms: AtomicU64,
     pub poke: AtomicBool,
     pub stop: AtomicBool,
+    pub health: Mutex<Arc<HashMap<String, crate::health::DiskHealth>>>,
 }
 
 pub fn start(info: Arc<StaticInfo>, repaint: impl Fn() + Send + 'static, interval_ms: u64) -> Arc<Shared> {
@@ -434,7 +437,26 @@ pub fn start(info: Arc<StaticInfo>, repaint: impl Fn() + Send + 'static, interva
         interval_ms: AtomicU64::new(interval_ms),
         poke: AtomicBool::new(false),
         stop: AtomicBool::new(false),
+        health: Mutex::new(Arc::new(HashMap::new())),
     });
+    // SMART changes slowly and UDisks only re-reads it every few minutes: its own thread, once a minute
+    let sh = shared.clone();
+    std::thread::Builder::new()
+        .name("disk-health".into())
+        .spawn(move || {
+            while !sh.stop.load(Ordering::Relaxed) {
+                let names: Vec<String> = list_disks().into_iter().map(|d| d.name).collect();
+                let h = crate::health::read_all(&names);
+                *sh.health.lock().unwrap() = Arc::new(h);
+                for _ in 0..600 {
+                    if sh.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        })
+        .expect("disk health thread");
     let sh = shared.clone();
     std::thread::Builder::new()
         .name("sampler".into())
@@ -443,7 +465,8 @@ pub fn start(info: Arc<StaticInfo>, repaint: impl Fn() + Send + 'static, interva
             while !sh.stop.load(Ordering::Relaxed) {
                 let t0 = Instant::now();
                 let force_services = sh.poke.swap(false, Ordering::Relaxed);
-                let snap = s.sample(force_services);
+                let mut snap = s.sample(force_services);
+                snap.health = sh.health.lock().unwrap().clone();
                 *sh.latest.lock().unwrap() = Some(Arc::new(snap));
                 repaint();
                 let wait = Duration::from_millis(sh.interval_ms.load(Ordering::Relaxed));

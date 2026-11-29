@@ -150,7 +150,8 @@ impl Perf {
                 let x = s.disks.get(&di.name);
                 let busy = x.map(|x| x.busy).unwrap_or(0.0);
                 let t = x.and_then(|x| x.temp).map(|t| format!(" ({t:.0} °C)")).unwrap_or_default();
-                (format!("{} · {}", di.kind, di.model), format!("{}{t}", fmt_pct(busy)))
+                let h = s.health.get(&di.name).map(|h| format!(" · {}", h.label())).unwrap_or_default();
+                (format!("{} · {}", di.kind, di.model), format!("{}{t}{h}", fmt_pct(busy)))
             }
             Kind::Net(name) => {
                 let Some(n) = info.nics.iter().find(|x| &x.name == name) else { return ("Removed".into(), String::new()) };
@@ -488,6 +489,9 @@ impl Perf {
             Kind::Disk(name) => {
                 let Some(di) = info.disks.iter().find(|x| &x.name == name) else { return };
                 let x = s.disks.get(&di.name).cloned().unwrap_or_default();
+                if let Some(h) = s.health.get(&di.name) {
+                    st.health = Some(h.clone());
+                }
                 st.big("Active time", fmt_pct(x.busy), None);
                 st.big("Average response time", format!("{:.2} ms", x.resp_ms), None);
 
@@ -743,6 +747,8 @@ pub fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> 
 struct Stats {
     big: Vec<(String, String, Option<(Color32, bool)>)>,
     details: Vec<(String, String)>,
+    /// a disk's SMART health, shown as a card above the numbers
+    health: Option<crate::health::DiskHealth>,
 }
 
 impl Stats {
@@ -753,6 +759,10 @@ impl Stats {
         self.details.push((title.into(), value));
     }
     fn ui(&self, ui: &mut Ui) {
+        if let Some(h) = &self.health {
+            health_card(ui, h);
+            ui.add_space(14.0);
+        }
         egui::Grid::new("big-stats").num_columns(2).spacing([24.0, 14.0]).min_col_width(140.0).show(ui, |ui| {
             for (i, (title, value, accent)) in self.big.iter().enumerate() {
                 ui.horizontal(|ui| {
@@ -789,4 +799,41 @@ impl Stats {
         });
         let _ = (Stroke::NONE, StrokeKind::Inside);
     }
+}
+
+/// A disk's SMART health: a coloured status line, what is wrong, and the key values.
+fn health_card(ui: &mut Ui, h: &crate::health::DiskHealth) {
+    use crate::health::Level;
+    let color = match h.level {
+        Level::Good => Color32::from_rgb(46, 194, 126),
+        Level::Warning => Color32::from_rgb(229, 165, 10),
+        Level::Failing => Color32::from_rgb(224, 27, 36),
+    };
+    egui::Frame::new()
+        .fill(color.gamma_multiply(0.14))
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.6)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 6.0, color);
+                ui.label(RichText::new(format!("Drive health: {}", h.label())).font(FontId::new(17.0, bold())));
+            });
+            for (_, p) in &h.problems {
+                ui.label(format!("• {}", capitalize(p)));
+            }
+            if !h.facts.is_empty() {
+                ui.add_space(4.0);
+                egui::Grid::new("health-facts").num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
+                    for (k, v) in &h.facts {
+                        ui.label(RichText::new(k).color(dim(ui)));
+                        ui.label(v);
+                        ui.end_row();
+                    }
+                });
+            }
+            ui.label(RichText::new("From SMART, read by UDisks").size(12.0).color(dim(ui)));
+        });
 }

@@ -106,8 +106,8 @@ impl Node {
         let mut pids = vec![];
         self.procs(&mut pids);
         match &self.container {
-            Some((engine, id, name)) => actions::Target { name: name.clone(), pids, container: Some((*engine, id.clone())) },
-            None => actions::Target { name: self.name.clone(), pids, container: None },
+            Some((engine, id, name)) => actions::Target { key: self.key.clone(), name: name.clone(), pids, container: Some((*engine, id.clone())) },
+            None => actions::Target { key: self.key.clone(), name: self.name.clone(), pids, container: None },
         }
     }
 }
@@ -691,6 +691,10 @@ impl Apps {
                                     }
                                     _ => {
                                         match &f.icon {
+                                            // an action on this row is running
+                                            _ if ctx.pending.is_busy(&f.key) => {
+                                                ui.add(egui::Spinner::new().size(18.0));
+                                            }
                                             Some(path) => {
                                                 ui.add(egui::Image::new(format!("file://{path}")).fit_to_exact_size(Vec2::splat(18.0)));
                                             }
@@ -899,7 +903,7 @@ impl Apps {
 fn send(t: actions::Target, sig: i32, ctx: &Ctx) {
     let shared = ctx.shared.clone();
     let wake = ctx.waker();
-    actions::act(t, sig, ctx.tx.clone(), move || {
+    actions::act(t, sig, &ctx.pending, ctx.tx.clone(), move || {
         // refresh the list right away so the change shows
         shared.poke.store(true, std::sync::atomic::Ordering::Relaxed);
         wake();

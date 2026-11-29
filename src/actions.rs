@@ -2,7 +2,44 @@
 //! details and logs, and add the app to the desktop's app menu.
 
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+
+/// Actions still running, for the "Stopping X…" indicator. Shared between the
+/// window and the threads doing the work.
+#[derive(Clone, Default)]
+pub struct Pending(Arc<Mutex<Vec<(u64, String, String)>>>);
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Pending {
+    /// Marks `key` (a row) busy with `text` until the returned guard is dropped.
+    pub fn begin(&self, key: &str, text: String) -> Busy {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        self.0.lock().unwrap().push((id, key.to_string(), text));
+        Busy { pending: self.clone(), id }
+    }
+    /// the texts of the running actions, oldest first
+    pub fn texts(&self) -> Vec<String> {
+        self.0.lock().unwrap().iter().map(|p| p.2.clone()).collect()
+    }
+    pub fn is_busy(&self, key: &str) -> bool {
+        self.0.lock().unwrap().iter().any(|p| p.1 == key)
+    }
+}
+
+/// Removes its action from the pending list when dropped.
+pub struct Busy {
+    pending: Pending,
+    id: u64,
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.pending.0.lock().unwrap().retain(|p| p.0 != self.id);
+    }
+}
 
 pub enum Msg {
     Toast(String),
@@ -19,6 +56,8 @@ pub enum Msg {
 /// What to stop or signal: a process, an app (all its processes) or a container.
 #[derive(Clone, Debug)]
 pub struct Target {
+    /// the row it came from, to show it as busy
+    pub key: String,
     pub name: String,
     /// (pid, start time in ticks): a pid whose start time changed now belongs to
     /// another process and is left alone
@@ -30,6 +69,9 @@ pub struct Target {
 /// A command that has to run as root, waiting for the user's sudo password.
 #[derive(Clone, Debug)]
 pub struct Elevate {
+    /// the row it came from, and "Stopping dagger-engine", for the busy indicator
+    pub key: String,
+    pub progress: String,
     /// "stop dagger-engine", for the dialog and error messages
     pub what: String,
     pub argv: Vec<String>,
@@ -76,6 +118,17 @@ fn verb(sig: i32) -> &'static str {
         libc::SIGSTOP => "suspend",
         libc::SIGCONT => "continue",
         _ => "signal",
+    }
+}
+
+/// "Stopping dagger-engine"
+pub fn progress_text(name: &str, sig: i32) -> String {
+    match sig {
+        libc::SIGTERM => format!("Stopping {name}"),
+        libc::SIGKILL => format!("Force stopping {name}"),
+        libc::SIGSTOP => format!("Suspending {name}"),
+        libc::SIGCONT => format!("Resuming {name}"),
+        _ => format!("Sending {} to {name}", signal_name(sig)),
     }
 }
 
@@ -136,7 +189,7 @@ fn run_with_input(argv: &[String], input: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
     let err = String::from_utf8_lossy(&out.stderr);
-    let line = err.lines().map(str::trim).filter(|l| !l.is_empty()).last().unwrap_or("").to_string();
+    let line = err.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("").to_string();
     Err(if line.is_empty() { format!("{} failed ({})", argv[0], out.status) } else { line })
 }
 
@@ -156,9 +209,13 @@ fn is_sudoer() -> bool {
 ///
 /// Nothing of Task Center itself runs as root: inside an AppImage root couldn't
 /// even read the program's files (the mount is private to the user).
-pub fn act(t: Target, sig: i32, tx: Sender<Msg>, wake: impl Fn() + Send + 'static) {
+pub fn act(t: Target, sig: i32, pending: &Pending, tx: Sender<Msg>, wake: impl Fn() + Send + 'static) {
+    let busy = pending.begin(&t.key, format!("{}…", progress_text(&t.name, sig)));
+    wake();
     std::thread::spawn(move || {
-        if let Some(text) = act_blocking(&t, sig, &tx) {
+        let text = act_blocking(&t, sig, &tx);
+        drop(busy);
+        if let Some(text) = text {
             let _ = tx.send(Msg::Toast(text));
         }
         wake();
@@ -187,7 +244,7 @@ fn act_blocking(t: &Target, sig: i32, tx: &Sender<Msg>) -> Option<String> {
             Err(denied) => kill_argv(sig, &denied),
         },
     };
-    elevate(Elevate { what, argv, done, error: None }, tx)
+    elevate(Elevate { key: t.key.clone(), progress: progress_text(name, sig), what, argv, done, error: None }, tx)
 }
 
 fn elevate(e: Elevate, tx: &Sender<Msg>) -> Option<String> {
@@ -220,7 +277,9 @@ fn elevate(e: Elevate, tx: &Sender<Msg>) -> Option<String> {
 
 /// Runs `e` with `sudo`, giving it `password`. A wrong password comes back as a
 /// new password request carrying the error.
-pub fn run_elevated(mut e: Elevate, password: String, tx: Sender<Msg>, wake: impl Fn() + Send + 'static) {
+pub fn run_elevated(mut e: Elevate, password: String, pending: &Pending, tx: Sender<Msg>, wake: impl Fn() + Send + 'static) {
+    let busy = pending.begin(&e.key, format!("{} as administrator…", e.progress));
+    wake();
     std::thread::spawn(move || {
         // check the password first, so a failing command isn't taken for a wrong password
         let check = run_with_input(
@@ -242,6 +301,7 @@ pub fn run_elevated(mut e: Elevate, password: String, tx: Sender<Msg>, wake: imp
                 })
             }
         };
+        drop(busy);
         let _ = tx.send(msg);
         wake();
     });
@@ -249,7 +309,14 @@ pub fn run_elevated(mut e: Elevate, password: String, tx: Sender<Msg>, wake: imp
 
 /// method: StartUnit, StopUnit or RestartUnit. Runs in a thread; the answer
 /// comes back as a toast. The desktop asks for a password when it is needed.
-pub fn control_service(unit: String, user: bool, method: &'static str, tx: Sender<Msg>, wake: impl Fn() + Send + 'static) {
+pub fn control_service(unit: String, user: bool, method: &'static str, pending: &Pending, tx: Sender<Msg>, wake: impl Fn() + Send + 'static) {
+    let doing = match method {
+        "StartUnit" => "Starting",
+        "StopUnit" => "Stopping",
+        _ => "Restarting",
+    };
+    let busy = pending.begin(&format!("svc:{unit}"), format!("{doing} {unit}…"));
+    wake();
     std::thread::spawn(move || {
         let verb = match method {
             "StartUnit" => "Started",
@@ -276,6 +343,7 @@ pub fn control_service(unit: String, user: bool, method: &'static str, tx: Sende
             Err(zbus::Error::MethodError(_, Some(msg), _)) => format!("Could not change {unit}: {msg}"),
             Err(e) => format!("Could not change {unit}: {e}"),
         };
+        drop(busy);
         let _ = tx.send(Msg::Toast(text));
         wake();
     });

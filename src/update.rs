@@ -171,10 +171,10 @@ pub fn install_blocking(r: &Release) -> Result<(), String> {
             return Err(format!("download incomplete ({total} of {} bytes)", asset.size));
         }
         let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if let Some(want) = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
-            if !want.eq_ignore_ascii_case(&hex) {
-                return Err("the download is damaged (checksum mismatch)".into());
-            }
+        if let Some(want) = asset.digest.as_deref().and_then(|d| d.strip_prefix("sha256:"))
+            && !want.eq_ignore_ascii_case(&hex)
+        {
+            return Err("the download is damaged (checksum mismatch)".into());
         }
         let mut head = [0u8; 4];
         std::fs::File::open(&tmp).and_then(|mut f| f.read_exact(&mut head)).map_err(|e| e.to_string())?;

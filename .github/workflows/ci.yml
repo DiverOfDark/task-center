@@ -8,25 +8,37 @@ on:
 
 jobs:
   build:
-    # the oldest supported Ubuntu: the AppImage runs on systems with this glibc or newer
-    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        include:
+          # the oldest supported Ubuntu: the AppImage runs on systems with this glibc or newer
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # Caches saved here, on main, are the ones release (tag) runs can read:
+      # a cache saved during a tag run is visible only to that same tag.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: appimage-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update && sudo apt-get install -y desktop-file-utils
       - run: cargo build --release --locked
       - run: cargo test --release --locked
       - run: cargo clippy --release --locked
       - name: Build AppImage
-        run: packaging/build-appimage.sh target/release/task-center dist
+        run: ARCH=${{ matrix.arch }} packaging/build-appimage.sh target/release/task-center dist
       - name: Smoke test
         run: |
-          dist/Task_Center-x86_64.AppImage --appimage-extract-and-run --version
-          dist/Task_Center-x86_64.AppImage --appimage-extract-and-run --self-test
+          dist/Task_Center-${{ matrix.arch }}.AppImage --appimage-extract-and-run --version
+          dist/Task_Center-${{ matrix.arch }}.AppImage --appimage-extract-and-run --self-test
       - uses: actions/upload-artifact@v7
         with:
-          name: Task_Center-x86_64.AppImage
-          path: dist/Task_Center-x86_64.AppImage
+          name: Task_Center-${{ matrix.arch }}.AppImage
+          path: dist/Task_Center-${{ matrix.arch }}.AppImage

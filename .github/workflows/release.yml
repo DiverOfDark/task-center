@@ -25,7 +25,12 @@ jobs:
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml version $version"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
+      # reuse main's cache (same key as the CI workflow); don't save: a cache
+      # saved during a tag run can't be read by the next tag
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: appimage-${{ matrix.arch }}
+          save-if: false
       - run: sudo apt-get update && sudo apt-get install -y zsync desktop-file-utils
       - run: cargo build --release --locked
       - name: Build AppImage

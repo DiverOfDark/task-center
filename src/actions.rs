@@ -27,6 +27,9 @@ impl Pending {
     pub fn is_busy(&self, key: &str) -> bool {
         self.0.lock().unwrap().iter().any(|p| p.1 == key)
     }
+    pub fn any_starting_with(&self, prefix: &str) -> bool {
+        self.0.lock().unwrap().iter().any(|p| p.1.starts_with(prefix))
+    }
 }
 
 /// Removes its action from the pending list when dropped.
@@ -46,6 +49,10 @@ pub enum Msg {
     ServiceDetails { unit: String, props: Vec<(String, String)>, log: String },
     /// an action needs to run as root and sudo wants the user's password
     NeedPassword(Elevate),
+    /// SMART health of a disk read with smartctl (when UDisks isn't there)
+    Health(String, crate::health::DiskHealth),
+    /// the answer to "Check for updates" from the menu
+    UpdateChecked(Result<crate::update::Release, String>),
     /// a newer release is on GitHub
     UpdateAvailable(crate::update::Release),
     /// the new version was downloaded and put in place of the AppImage
@@ -79,6 +86,16 @@ pub struct Elevate {
     pub done: String,
     /// set when the previous password was wrong
     pub error: Option<String>,
+    /// what to do with the outcome
+    pub then: Then,
+}
+
+#[derive(Clone, Debug)]
+pub enum Then {
+    /// say how it went in a toast
+    Toast,
+    /// the command is smartctl for this disk: turn its output into its health
+    Smart(String),
 }
 
 /// Sends `sig` to every pid that still is the same process. Gone processes are
@@ -244,35 +261,92 @@ fn act_blocking(t: &Target, sig: i32, tx: &Sender<Msg>) -> Option<String> {
             Err(denied) => kill_argv(sig, &denied),
         },
     };
-    elevate(Elevate { key: t.key.clone(), progress: progress_text(name, sig), what, argv, done, error: None }, tx)
+    elevate(Elevate { key: t.key.clone(), progress: progress_text(name, sig), what, argv, done, error: None, then: Then::Toast }, tx)
 }
 
+/// Runs `e` as root without asking, if sudo allows it; asks for the password
+/// (sudoers) or lets pkexec ask (everyone else). Returns the toast, if any.
 fn elevate(e: Elevate, tx: &Sender<Msg>) -> Option<String> {
-    if crate::util::which("sudo").is_some() {
+    let msg = if unsafe { libc::geteuid() } == 0 {
+        // already root (e.g. inside a container)
+        run_as_root(&e, &[])
+    } else if crate::util::which("sudo").is_some() && run(&["sudo".into(), "-n".into(), "true".into()]).is_ok() {
         // already allowed without a password (NOPASSWD or a recent sudo in this session)
-        if run(&["sudo".into(), "-n".into(), "true".into()]).is_ok() {
-            let mut a = vec!["sudo".to_string(), "-n".into(), "--".into()];
-            a.extend(e.argv.iter().cloned());
-            return Some(match run(&a) {
-                Ok(()) => e.done,
-                Err(err) => format!("Could not {}: {err}", e.what),
-            });
-        }
-        if is_sudoer() {
-            let _ = tx.send(Msg::NeedPassword(e));
-            return None;
-        }
-    }
-    if crate::util::which("pkexec").is_some() {
+        run_as_root(&e, &["sudo", "-n", "--"])
+    } else if crate::util::which("sudo").is_some() && is_sudoer() {
+        Msg::NeedPassword(e)
+    } else if crate::util::which("pkexec").is_some() {
         // the desktop's own password dialog (polkit)
-        let mut a = vec!["pkexec".to_string(), "--".into()];
-        a.extend(e.argv.iter().cloned());
-        return Some(match run(&a) {
-            Ok(()) => e.done,
-            Err(err) => format!("Could not {}: {err}", e.what),
-        });
+        run_as_root(&e, &["pkexec", "--"])
+    } else {
+        Msg::Toast(format!("Not allowed to {}: it needs administrator rights", e.what))
+    };
+    match msg {
+        Msg::Toast(t) => Some(t),
+        other => {
+            let _ = tx.send(other);
+            None
+        }
     }
-    Some(format!("Not allowed to {}: it belongs to another user", e.what))
+}
+
+/// Runs `e.argv` behind `prefix` (sudo or pkexec) and says how it went.
+fn run_as_root(e: &Elevate, prefix: &[&str]) -> Msg {
+    let mut a: Vec<String> = prefix.iter().map(|s| s.to_string()).collect();
+    a.extend(e.argv.iter().cloned());
+    match &e.then {
+        Then::Toast => Msg::Toast(match run(&a) {
+            Ok(()) => e.done.clone(),
+            Err(err) => format!("Could not {}: {err}", e.what),
+        }),
+        Then::Smart(disk) => match run_stdout(&a) {
+            Ok(out) => match crate::health::from_smartctl(&out) {
+                Some(h) => Msg::Health(disk.clone(), h),
+                None => Msg::Toast(format!("{disk} doesn't report SMART health")),
+            },
+            Err(err) => Msg::Toast(format!("Could not {}: {err}", e.what)),
+        },
+    }
+}
+
+/// Runs a program and returns what it printed. Its exit code is ignored
+/// (smartctl uses it for warnings), only an empty output counts as failing.
+fn run_stdout(argv: &[String]) -> Result<String, String> {
+    let out = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("{}: {e}", argv[0]))?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if text.trim().is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("no output").to_string());
+    }
+    Ok(text)
+}
+
+/// Reads a disk's SMART data with smartctl as root (for systems without UDisks).
+pub fn read_smart(disk: String, pending: &Pending, tx: Sender<Msg>, wake: impl Fn() + Send + 'static) {
+    let busy = pending.begin(&format!("smart:{disk}"), format!("Reading SMART of {disk}…"));
+    wake();
+    std::thread::spawn(move || {
+        let e = Elevate {
+            key: format!("smart:{disk}"),
+            progress: format!("Reading SMART of {disk}"),
+            what: format!("read the SMART data of {disk}"),
+            argv: crate::health::smartctl_argv(&disk),
+            done: String::new(),
+            error: None,
+            then: Then::Smart(disk),
+        };
+        let toast = elevate(e, &tx);
+        drop(busy);
+        if let Some(t) = toast {
+            let _ = tx.send(Msg::Toast(t));
+        }
+        wake();
+    });
 }
 
 /// Runs `e` with `sudo`, giving it `password`. A wrong password comes back as a
@@ -292,14 +366,7 @@ pub fn run_elevated(mut e: Elevate, password: String, pending: &Pending, tx: Sen
                 e.error = Some("Wrong password. Try again.".into());
                 Msg::NeedPassword(e)
             }
-            Ok(()) => {
-                let mut a = vec!["sudo".to_string(), "-n".into(), "--".into()];
-                a.extend(e.argv.iter().cloned());
-                Msg::Toast(match run(&a) {
-                    Ok(()) => e.done,
-                    Err(err) => format!("Could not {}: {err}", e.what),
-                })
-            }
+            Ok(()) => run_as_root(&e, &["sudo", "-n", "--"]),
         };
         drop(busy);
         let _ = tx.send(msg);

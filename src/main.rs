@@ -84,6 +84,9 @@ impl Ctx {
     }
 }
 
+/// the outcome of a "Check for updates": the latest release, or why it failed
+type UpdateCheck = Result<update::Release, String>;
+
 struct TaskCenter {
     info: Arc<sys::StaticInfo>,
     shared: Arc<sys::Shared>,
@@ -104,6 +107,8 @@ struct TaskCenter {
     speed_ms: u64,
     show_shortcuts: bool,
     show_about: bool,
+    /// the "Check for updates" dialog: None while closed, Some(None) while checking
+    update_check: Option<Option<UpdateCheck>>,
     started: Instant,
     shot_requested: bool,
     /// a command waiting for the sudo password, and the password typed so far
@@ -153,6 +158,7 @@ impl TaskCenter {
             speed_ms,
             show_shortcuts: false,
             show_about: false,
+            update_check: None,
             started: Instant::now(),
             shot_requested: false,
             elevate: None,
@@ -222,6 +228,21 @@ impl TaskCenter {
             match m {
                 Msg::Toast(t) => self.toasts.push((t, Instant::now())),
                 Msg::NeedPassword(e) => self.elevate = Some((e, String::new())),
+                Msg::Health(disk, h) => {
+                    self.toasts.push((format!("Read the health of {disk}: {}", h.summary()), Instant::now()));
+                    self.perf.smart.insert(disk, h);
+                }
+                Msg::UpdateChecked(result) => {
+                    if let Ok(r) = &result
+                        && update::is_newer(&r.version, env!("CARGO_PKG_VERSION"))
+                        && self.updated.is_none()
+                    {
+                        self.update = Some(r.clone());
+                    }
+                    if self.update_check.is_some() {
+                        self.update_check = Some(Some(result));
+                    }
+                }
                 Msg::UpdateAvailable(r) => {
                     if self.updated.is_none() && !self.updating {
                         self.update = Some(r);
@@ -285,6 +306,7 @@ impl TaskCenter {
                     ui.separator();
                     if ui.button("Check for updates").clicked() {
                         self.last_update_check = Some(Instant::now());
+                        self.update_check = Some(None);
                         update::check(false, self.ctx.tx.clone(), self.ctx.waker());
                         ui.close();
                     }
@@ -473,6 +495,63 @@ impl TaskCenter {
         });
     }
 
+    /// The answer to "Check for updates": a spinner, then what was found.
+    fn update_check_dialog(&mut self, ctx: &egui::Context) {
+        let Some(state) = self.update_check.clone() else { return };
+        let current = env!("CARGO_PKG_VERSION");
+        let mut close = false;
+        let r = egui::Modal::new(egui::Id::unique("update-check")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.label(RichText::new("Updates").font(FontId::new(18.0, heavy())));
+            ui.add_space(8.0);
+            match &state {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking GitHub for a new version…");
+                    });
+                }
+                Some(Ok(r)) if update::is_newer(&r.version, current) => {
+                    ui.label(RichText::new(format!("{APP_NAME} {} is available.", r.version)).font(FontId::new(16.0, bold())));
+                    ui.label(RichText::new(format!("You have {current}.")).color(dim(ui)));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if update::appimage().is_some() && r.asset.is_some() {
+                            if ui.button("Update now").clicked() && !self.updating {
+                                self.updating = true;
+                                self.update = Some(r.clone());
+                                update::install(r.clone(), self.ctx.tx.clone(), self.ctx.waker());
+                                close = true;
+                            }
+                        } else if ui.button("Download").on_hover_text("This copy isn't an AppImage, so it can't replace itself").clicked() {
+                            update::open_url(update::RELEASES_PAGE);
+                        }
+                        if ui.button("What's new").clicked() {
+                            update::open_url(&r.page);
+                        }
+                    });
+                }
+                Some(Ok(r)) => {
+                    ui.label(RichText::new("You have the latest version.").font(FontId::new(16.0, bold())));
+                    ui.label(RichText::new(format!("{APP_NAME} {current} (latest release: {})", r.version)).color(dim(ui)));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new("Could not check for updates.").font(FontId::new(16.0, bold())));
+                    ui.add(egui::Label::new(RichText::new(e).color(dim(ui))).wrap());
+                    ui.add_space(6.0);
+                    if ui.link("Open the releases page").clicked() {
+                        update::open_url(update::RELEASES_PAGE);
+                    }
+                }
+            }
+            ui.add_space(10.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.button("Close").clicked()).inner
+        });
+        if close || r.inner || r.should_close() {
+            self.update_check = None;
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.show_shortcuts {
             let r = egui::Modal::new(egui::Id::unique("shortcuts")).show(ctx, |ui| {
@@ -514,6 +593,17 @@ impl TaskCenter {
                     );
                     ui.add_space(6.0);
                     ui.label(RichText::new("Written in Rust with egui · GPL-3.0-or-later").color(dim(ui)));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        // centre the three links
+                        let w = 290.0;
+                        ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                        for (label, url) in [("GitHub page", update::HOME_PAGE), ("Releases", update::RELEASES_PAGE), ("Report a problem", update::ISSUES_PAGE)] {
+                            if ui.link(label).on_hover_text(url).clicked() {
+                                update::open_url(url);
+                            }
+                        }
+                    });
                     ui.add_space(8.0);
                     ui.button("Close").clicked()
                 })
@@ -577,12 +667,15 @@ impl TaskCenter {
                 });
         }
         if let Some((text, _)) = self.toasts.last() {
+            let edge = Color32::from_white_alpha(40);
             egui::Area::new(egui::Id::unique("toast"))
                 .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0 - lift))
                 .interactable(false)
                 .show(ctx, |ui| {
                     egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(30, 30, 34, 235))
+                        .fill(Color32::from_rgb(30, 30, 34))
+                        .stroke(Stroke::new(1.0, edge))
+                        .shadow(egui::Shadow { offset: [0, 4], blur: 16, spread: 0, color: Color32::from_black_alpha(110) })
                         .corner_radius(CornerRadius::same(18))
                         .inner_margin(Margin::symmetric(18, 10))
                         .show(ui, |ui| {
@@ -637,12 +730,19 @@ impl eframe::App for TaskCenter {
                     ui.centered_and_justified(|ui| ui.spinner());
                 }
                 Some(snap) => match self.tab {
-                    Tab::Performance => self.perf.ui(ui, &snap, &self.info),
+                    Tab::Performance => {
+                        self.perf.smart_busy = self.ctx.pending.any_starting_with("smart:");
+                        self.perf.ui(ui, &snap, &self.info);
+                        if let Some(disk) = self.perf.smart_request.take() {
+                            actions::read_smart(disk, &self.ctx.pending, self.ctx.tx.clone(), self.ctx.waker());
+                        }
+                    }
                     Tab::Apps => self.apps.ui(ui, &snap, &self.search, &self.ctx),
                     Tab::Services => self.services.ui(ui, &snap, &self.search, &self.ctx),
                 },
             });
         self.dialogs(&ctx);
+        self.update_check_dialog(&ctx);
         self.password_dialog(&ctx);
         self.apps.dialogs(&ctx, &self.ctx);
         self.services.dialogs(&ctx, &self.ctx);
@@ -814,7 +914,9 @@ fn self_test() {
     p.sync(&reduced);
     println!("hotplug: back to {} after removal", p.device_keys().len());
     let names: Vec<String> = snap2.info.disks.iter().map(|d| d.name.clone()).collect();
-    for (name, h) in health::read_all(&names) {
+    let report = health::read_all(&names);
+    println!("udisks: {}", report.udisks);
+    for (name, h) in report.disks {
         println!("health {name}: {} {:?}", h.summary(), h.facts);
     }
     let mut apps = apps::Apps::new(vec![]);

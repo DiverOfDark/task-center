@@ -411,7 +411,7 @@ pub struct Snapshot {
     /// running Docker and Podman containers (names for the ids found in cgroups)
     pub containers: Arc<Vec<Container>>,
     /// SMART health of each disk, by kernel name; refreshed about once a minute
-    pub health: Arc<HashMap<String, crate::health::DiskHealth>>,
+    pub health: Arc<crate::health::Report>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -428,7 +428,7 @@ pub struct Shared {
     pub interval_ms: AtomicU64,
     pub poke: AtomicBool,
     pub stop: AtomicBool,
-    pub health: Mutex<Arc<HashMap<String, crate::health::DiskHealth>>>,
+    pub health: Mutex<Arc<crate::health::Report>>,
 }
 
 pub fn start(info: Arc<StaticInfo>, repaint: impl Fn() + Send + 'static, interval_ms: u64) -> Arc<Shared> {
@@ -437,7 +437,7 @@ pub fn start(info: Arc<StaticInfo>, repaint: impl Fn() + Send + 'static, interva
         interval_ms: AtomicU64::new(interval_ms),
         poke: AtomicBool::new(false),
         stop: AtomicBool::new(false),
-        health: Mutex::new(Arc::new(HashMap::new())),
+        health: Mutex::new(Arc::new(crate::health::Report::default())),
     });
     // SMART changes slowly and UDisks only re-reads it every few minutes: its own thread, once a minute
     let sh = shared.clone();

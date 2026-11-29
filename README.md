@@ -7,7 +7,8 @@ A task manager for the Linux desktop, written in Rust (egui).
   card (NVIDIA through `nvidia-smi`, AMD/Intel through the kernel), fans and
   a laptop battery. Each disk shows its health from SMART (through UDisks,
   no password needed): bad sectors, wear and spare space of SSDs, media
-  errors, power-on time.
+  errors, power-on time. Without UDisks the disk page offers to read it
+  with `smartctl` (smartmontools) as administrator.
 - **Apps**: running apps (grouped by their desktop entries, with their icons),
   Flatpaks, AppImages, Docker and Podman containers, and all other processes
   as a tree, with CPU, memory, disk and GPU use. Stop, force stop,

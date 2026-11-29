@@ -10,6 +10,8 @@ use crate::actions::Msg;
 
 pub const REPO: &str = "DiverOfDark/task-center";
 pub const RELEASES_PAGE: &str = "https://github.com/DiverOfDark/task-center/releases/latest";
+pub const HOME_PAGE: &str = "https://github.com/DiverOfDark/task-center";
+pub const ISSUES_PAGE: &str = "https://github.com/DiverOfDark/task-center/issues";
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -111,14 +113,14 @@ pub fn latest() -> Result<Release, String> {
     Ok(Release { version: r.tag_name.trim_start_matches(['v', 'V']).to_string(), page: r.html_url, asset })
 }
 
-/// Looks for a newer release in a thread. `quiet`: say nothing when there is none
-/// or GitHub can't be reached (the check at start).
+/// Looks for a newer release in a thread. `quiet` (the automatic check): only
+/// speak up when there is one. Otherwise (the menu) the answer always comes back.
 pub fn check(quiet: bool, tx: Sender<Msg>, wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         let msg = match latest() {
-            Ok(r) if is_newer(&r.version, env!("CARGO_PKG_VERSION")) => Some(Msg::UpdateAvailable(r)),
-            Ok(_) => (!quiet).then(|| Msg::Toast(format!("{} is up to date", crate::actions::APP_NAME))),
-            Err(e) => (!quiet).then(|| Msg::Toast(format!("Could not check for updates: {e}"))),
+            Ok(r) if quiet && is_newer(&r.version, env!("CARGO_PKG_VERSION")) => Some(Msg::UpdateAvailable(r)),
+            Ok(_) | Err(_) if quiet => None,
+            result => Some(Msg::UpdateChecked(result)),
         };
         if let Some(m) = msg {
             let _ = tx.send(m);

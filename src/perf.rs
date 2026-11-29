@@ -41,9 +41,28 @@ pub struct Perf {
     /// 0..1: how far we are between the last sample and the next one
     pub phase: f64,
     devs: Vec<Dev>,
+    /// SMART health read with smartctl, for systems without UDisks
+    pub smart: HashMap<String, crate::health::DiskHealth>,
+    /// a disk whose "Read with smartctl" button was pressed; the window runs it
+    pub smart_request: Option<String>,
+    /// a smartctl read is running (no second click meanwhile)
+    pub smart_busy: bool,
+}
+
+/// What the disk page says about a drive's health.
+#[derive(Clone)]
+enum HealthCard {
+    Known(crate::health::DiskHealth),
+    /// no data, why, and the disk to read with smartctl (when smartctl is installed)
+    Unknown { why: String, disk: String, smartctl: bool, busy: bool },
 }
 
 impl Perf {
+    /// A disk's health: from UDisks, else from an earlier smartctl read.
+    fn disk_health(&self, s: &Snapshot, disk: &str) -> Option<crate::health::DiskHealth> {
+        s.health.disks.get(disk).or_else(|| self.smart.get(disk)).cloned()
+    }
+
     pub fn new(info: &StaticInfo) -> Self {
         let mut devs = vec![
             Dev { key: "cpu".into(), title: "CPU".into(), kind: Kind::Cpu, color: colors::CPU },
@@ -59,7 +78,18 @@ impl Perf {
             devs.push(Dev { key: format!("gpu:{}", g.id), title: format!("GPU {i}"), kind: Kind::Gpu(i), color: colors::GPU });
         }
         let selected = std::env::var("TASK_CENTER_DEVICE").unwrap_or("cpu".into());
-        Perf { sidebar: true, selected, cpu_overall: false, hist: HashMap::new(), tick: 0, phase: 0.0, devs }
+        Perf {
+            sidebar: true,
+            selected,
+            cpu_overall: false,
+            hist: HashMap::new(),
+            tick: 0,
+            phase: 0.0,
+            devs,
+            smart: HashMap::new(),
+            smart_request: None,
+            smart_busy: false,
+        }
     }
 
     /// Rebuilds the device list after a disk or network card was plugged in or removed,
@@ -150,7 +180,7 @@ impl Perf {
                 let x = s.disks.get(&di.name);
                 let busy = x.map(|x| x.busy).unwrap_or(0.0);
                 let t = x.and_then(|x| x.temp).map(|t| format!(" ({t:.0} °C)")).unwrap_or_default();
-                let h = s.health.get(&di.name).map(|h| format!(" · {}", h.label())).unwrap_or_default();
+                let h = self.disk_health(s, &di.name).map(|h| format!(" · {}", h.label())).unwrap_or_default();
                 (format!("{} · {}", di.kind, di.model), format!("{}{t}{h}", fmt_pct(busy)))
             }
             Kind::Net(name) => {
@@ -302,13 +332,17 @@ impl Perf {
                 ui.add_space(20.0);
                 ui.vertical(|ui| {
                     ui.set_width(stats_w);
-                    stats.ui(ui);
+                    if let Some(disk) = stats.ui(ui) {
+                        self.smart_request = Some(disk);
+                    }
                 });
             });
         } else {
             self.graphs(ui, d, s, info, graphs_w, graphs_h);
             ui.add_space(16.0);
-            stats.ui(ui);
+            if let Some(disk) = stats.ui(ui) {
+                self.smart_request = Some(disk);
+            }
         }
     }
 
@@ -489,9 +523,21 @@ impl Perf {
             Kind::Disk(name) => {
                 let Some(di) = info.disks.iter().find(|x| &x.name == name) else { return };
                 let x = s.disks.get(&di.name).cloned().unwrap_or_default();
-                if let Some(h) = s.health.get(&di.name) {
-                    st.health = Some(h.clone());
-                }
+                st.health = Some(match self.disk_health(s, &di.name) {
+                    Some(h) => HealthCard::Known(h),
+                    None => HealthCard::Unknown {
+                        why: if s.health.udisks {
+                            "UDisks has no SMART data for this drive (USB drives and virtual disks often have none).".into()
+                        } else {
+                            "The UDisks2 service isn't running, so SMART can't be read without a password. \
+                             Install the udisks2 package, or read it once with smartctl."
+                                .into()
+                        },
+                        disk: di.name.clone(),
+                        smartctl: crate::util::which("smartctl").is_some(),
+                        busy: self.smart_busy,
+                    },
+                });
                 st.big("Active time", fmt_pct(x.busy), None);
                 st.big("Average response time", format!("{:.2} ms", x.resp_ms), None);
 
@@ -748,7 +794,7 @@ struct Stats {
     big: Vec<(String, String, Option<(Color32, bool)>)>,
     details: Vec<(String, String)>,
     /// a disk's SMART health, shown as a card above the numbers
-    health: Option<crate::health::DiskHealth>,
+    health: Option<HealthCard>,
 }
 
 impl Stats {
@@ -758,10 +804,21 @@ impl Stats {
     fn detail(&mut self, title: &str, value: String) {
         self.details.push((title.into(), value));
     }
-    fn ui(&self, ui: &mut Ui) {
-        if let Some(h) = &self.health {
-            health_card(ui, h);
-            ui.add_space(14.0);
+    /// Returns the disk to read with smartctl when its button was pressed.
+    fn ui(&self, ui: &mut Ui) -> Option<String> {
+        let mut smart = None;
+        match &self.health {
+            Some(HealthCard::Known(h)) => {
+                health_card(ui, h);
+                ui.add_space(14.0);
+            }
+            Some(HealthCard::Unknown { why, disk, smartctl, busy }) => {
+                if unknown_health_card(ui, why, *smartctl, *busy) {
+                    smart = Some(disk.clone());
+                }
+                ui.add_space(14.0);
+            }
+            None => {}
         }
         egui::Grid::new("big-stats").num_columns(2).spacing([24.0, 14.0]).min_col_width(140.0).show(ui, |ui| {
             for (i, (title, value, accent)) in self.big.iter().enumerate() {
@@ -798,6 +855,7 @@ impl Stats {
             }
         });
         let _ = (Stroke::NONE, StrokeKind::Inside);
+        smart
     }
 }
 
@@ -834,6 +892,41 @@ fn health_card(ui: &mut Ui, h: &crate::health::DiskHealth) {
                     }
                 });
             }
-            ui.label(RichText::new("From SMART, read by UDisks").size(12.0).color(dim(ui)));
+            let from = if h.source == "UDisks" { "From SMART, read by UDisks" } else { "From SMART, read with smartctl when you asked" };
+            ui.label(RichText::new(from).size(12.0).color(dim(ui)));
         });
+}
+
+/// The health card when there's no SMART data: why, and a button to read it with smartctl.
+/// Returns whether the button was pressed.
+fn unknown_health_card(ui: &mut Ui, why: &str, smartctl: bool, busy: bool) -> bool {
+    let mut pressed = false;
+    let color = dim(ui);
+    egui::Frame::new()
+        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.5)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                ui.painter().circle_stroke(r.center(), 5.5, egui::Stroke::new(1.5, color));
+                ui.label(RichText::new("Drive health: unknown").font(FontId::new(17.0, bold())));
+            });
+            ui.add(egui::Label::new(RichText::new(why).color(color)).wrap());
+            ui.add_space(4.0);
+            if smartctl {
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("Read with smartctl")).on_hover_text("Runs smartctl as administrator; asks for your password").clicked() {
+                        pressed = true;
+                    }
+                    if busy {
+                        ui.spinner();
+                    }
+                });
+            } else {
+                ui.label(RichText::new("Or install smartmontools to read it with smartctl.").size(12.5).color(color));
+            }
+        });
+    pressed
 }

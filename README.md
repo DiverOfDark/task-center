@@ -8,7 +8,10 @@ A task manager for the Linux desktop, written in Rust (egui).
   a laptop battery. Each disk shows its health from SMART (through UDisks,
   no password needed): bad sectors, wear and spare space of SSDs, media
   errors, power-on time. Without UDisks the disk page offers to read it
-  with `smartctl` (smartmontools) as administrator.
+  with `smartctl` (smartmontools) as administrator. Temperatures include
+  memory modules that have a sensor (DDR5, and DDR4 with a thermal sensor,
+  through the kernel's `spd5118`/`jc42` drivers) and graphics memory where
+  the driver reports it (AMD dedicated cards, NVIDIA data-centre cards).
 - **Apps**: running apps (grouped by their desktop entries, with their icons),
   Flatpaks, AppImages, Docker and Podman containers, and all other processes
   as a tree, with CPU, memory, disk and GPU use. Stop, force stop,

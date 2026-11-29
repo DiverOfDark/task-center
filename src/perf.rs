@@ -196,7 +196,8 @@ impl Perf {
             }
             Kind::Memory => {
                 let pct = if s.mem.total > 0.0 { s.mem.used / s.mem.total * 100.0 } else { 0.0 };
-                (format!("{} / {}", fmt_bytes(s.mem.used), fmt_bytes(s.mem.total)), fmt_pct(pct))
+                let t = hottest(&s.mem.module_temps).map(|t| format!(" ({t:.0} °C)")).unwrap_or_default();
+                (format!("{} / {}", fmt_bytes(s.mem.used), fmt_bytes(s.mem.total)), format!("{}{t}", fmt_pct(pct)))
             }
             Kind::Disk(name) => {
                 let Some(di) = info.disks.iter().find(|x| &x.name == name) else { return ("Removed".into(), String::new()) };
@@ -533,6 +534,9 @@ impl Perf {
                 st.big("Cached", fmt_bytes(m.cached), None);
                 st.big("Swap used", fmt_bytes(m.swap_used), Some((colors::SWAP, false)));
                 st.big("Swap available", fmt_bytes(m.swap_total - m.swap_used), None);
+                if let Some(t) = hottest(&m.module_temps) {
+                    st.big(if m.module_temps.len() > 1 { "Temperature (hottest)" } else { "Temperature" }, format!("{t:.0} °C"), None);
+                }
                 if !m.zram.is_empty() {
                     let orig: f64 = m.zram.iter().map(|z| z.orig).sum();
                     let used: f64 = m.zram.iter().map(|z| z.mem_used).sum();
@@ -540,6 +544,12 @@ impl Perf {
                     st.big("Saved by zram", fmt_bytes((orig - used).max(0.0)), None);
                 }
                 st.detail("Total", fmt_bytes(m.total));
+                for (module, t) in &m.module_temps {
+                    st.detail(module, format!("{t:.0} °C"));
+                }
+                if m.module_temps.is_empty() {
+                    st.detail("Temperature", "not reported: needs modules with a sensor and the spd5118 (DDR5) or jc42 (DDR4) kernel module".into());
+                }
                 st.detail("Buffers", fmt_bytes(m.buffers));
                 st.detail("Shared", fmt_bytes(m.shared));
                 st.detail("Modified", fmt_bytes(m.dirty));
@@ -631,6 +641,15 @@ impl Perf {
                 st.big("Memory speed", fmt_freq(g.mem_clock), None);
                 st.big("Power draw", g.power.map(|p| format!("{p:.1} W")).unwrap_or("–".into()), None);
                 st.big("Temperature", g.temp.map(|t| format!("{t:.0} °C")).unwrap_or("–".into()), None);
+                if let Some(t) = g.mem_temp {
+                    st.big("Memory temperature", format!("{t:.0} °C"), None);
+                }
+                if let Some(t) = g.hotspot {
+                    st.big("Hotspot", format!("{t:.0} °C"), None);
+                }
+                if g.mem_temp.is_none() && gi.vendor == "NVIDIA" {
+                    st.detail("Memory temperature", "not reported by this card's driver".into());
+                }
                 st.detail("Max clock", fmt_freq(g.max_clock));
                 st.detail("Power limit", g.power_limit.map(|p| format!("{p:.0} W")).unwrap_or("–".into()));
                 st.detail("Fan", g.fan.map(|f| format!("{f:.0}%")).unwrap_or("–".into()));
@@ -968,4 +987,9 @@ fn kv_rows(ui: &mut Ui, rows: impl Iterator<Item = (String, String)>, label_shar
             });
         });
     }
+}
+
+/// the highest of (name, °C) readings
+fn hottest(temps: &[(String, f64)]) -> Option<f64> {
+    temps.iter().map(|t| t.1).reduce(f64::max)
 }

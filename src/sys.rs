@@ -254,6 +254,8 @@ pub struct MemSnap {
     pub swaps: Vec<SwapArea>,
     /// zswap (compressed cache in front of swap): (RAM it uses, data it holds), when enabled
     pub zswap: Option<(f64, f64)>,
+    /// (module, °C) for memory modules with a sensor (DDR5 spd5118, DDR4 jc42)
+    pub module_temps: Vec<(String, f64)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -336,6 +338,10 @@ pub struct GpuSnap {
     pub fan: Option<f64>,
     pub driver_version: String,
     pub link: String,
+    /// graphics memory temperature (AMD dedicated cards; NVIDIA data-centre cards)
+    pub mem_temp: Option<f64>,
+    /// the hottest spot on the chip (AMD "junction")
+    pub hotspot: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
@@ -493,6 +499,8 @@ struct ProcPrev {
 }
 
 struct Sampler {
+    /// whether nvidia-smi knows temperature.memory (None: not asked yet)
+    nv_mem_temp: Option<bool>,
     info: Arc<StaticInfo>,
     seq: u64,
     prev_time: Option<Instant>,
@@ -528,6 +536,7 @@ impl Sampler {
             .and_then(|s| s.lines().find(|l| l.starts_with("btime")).and_then(|l| l[6..].trim().parse().ok()))
             .unwrap_or(0.0);
         Sampler {
+            nv_mem_temp: None,
             info,
             seq: 0,
             prev_time: None,
@@ -709,13 +718,29 @@ impl Sampler {
             self.gpu_procs.clear();
         }
         if !nv.is_empty() && !asleep {
-            let fields = "index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,\
-                          power.limit,clocks.gr,clocks.mem,utilization.encoder,utilization.decoder,\
-                          driver_version,pcie.link.gen.current,pcie.link.width.current,fan.speed,clocks.max.gr";
-            let res = Command::new("nvidia-smi")
-                .args([&format!("--query-gpu={fields}"), "--format=csv,noheader,nounits"])
-                .env("LC_ALL", "C")
-                .output();
+            let mut fields = "index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,\
+                              power.limit,clocks.gr,clocks.mem,utilization.encoder,utilization.decoder,\
+                              driver_version,pcie.link.gen.current,pcie.link.width.current,fan.speed,clocks.max.gr"
+                .to_string();
+            // memory temperature: data-centre cards report it, GeForce says N/A, old drivers don't know the field
+            if self.nv_mem_temp != Some(false) {
+                fields.push_str(",temperature.memory");
+            }
+            let query = |fields: &str| {
+                Command::new("nvidia-smi")
+                    .args([&format!("--query-gpu={fields}"), "--format=csv,noheader,nounits"])
+                    .env("LC_ALL", "C")
+                    .output()
+            };
+            let mut res = query(&fields);
+            if self.nv_mem_temp.is_none() {
+                let ok = res.as_ref().is_ok_and(|o| o.status.success());
+                self.nv_mem_temp = Some(ok);
+                if !ok {
+                    fields = fields.trim_end_matches(",temperature.memory").to_string();
+                    res = query(&fields);
+                }
+            }
             if let Ok(res) = res {
                 let text = String::from_utf8_lossy(&res.stdout).to_string();
                 for (g, line) in nv.iter().zip(text.lines()) {
@@ -729,6 +754,8 @@ impl Sampler {
                         mem_used: n(r[2]).map(|x| x * 1048576.0),
                         mem_total: n(r[3]).map(|x| x * 1048576.0),
                         temp: n(r[4]),
+                        mem_temp: r.get(16).and_then(|x| n(x)),
+                        hotspot: None,
                         power: n(r[5]),
                         power_limit: n(r[6]),
                         clock: n(r[7]),
@@ -759,6 +786,8 @@ impl Sampler {
                 power: power.map(|p| p as f64 / 1e6),
                 clock: hwr("freq1_input").map(|c| c as f64 / 1e6),
                 enc: read_u64(&format!("{dev}/vcn_busy_percent")).map(|x| x as f64),
+                mem_temp: hw.as_deref().and_then(|h| hwmon_temp(h, "mem")),
+                hotspot: hw.as_deref().and_then(|h| hwmon_temp(h, "junction")),
                 driver_version: g.driver.clone(),
                 link: "–".into(),
                 ..Default::default()
@@ -1075,7 +1104,42 @@ fn mem() -> MemSnap {
         swaps: swap_areas(),
         zswap: (read("/sys/module/zswap/parameters/enabled").as_deref() == Some("Y") || g("Zswapped") > 0.0)
             .then(|| (g("Zswap"), g("Zswapped"))),
+        module_temps: module_temps(),
     }
+}
+
+/// Temperatures of the memory modules that have a sensor: DDR5 (the spd5118
+/// driver) and DDR4 with a thermal sensor (jc42). Each module sits at its own
+/// SMBus address; they're numbered in that order ("Module 1", "Module 2").
+fn module_temps() -> Vec<(String, f64)> {
+    let mut found: Vec<(u32, f64)> = vec![];
+    let Ok(dir) = fs::read_dir("/sys/class/hwmon") else { return vec![] };
+    for e in dir.filter_map(|e| e.ok()) {
+        let p = e.path();
+        let name = read(&format!("{}/name", p.display())).unwrap_or_default();
+        if name != "spd5118" && name != "jc42" {
+            continue;
+        }
+        let Some(t) = read_i64(&format!("{}/temp1_input", p.display())) else { continue };
+        // device -> …/<bus>-00<addr>, e.g. 13-0051
+        let dev = fs::read_link(p.join("device")).ok().and_then(|l| l.file_name().map(|f| f.to_string_lossy().to_string())).unwrap_or_default();
+        let (bus, addr) = dev.split_once('-').unwrap_or(("0", "0"));
+        let addr = u32::from_str_radix(addr, 16).unwrap_or(0);
+        let key = bus.parse::<u32>().unwrap_or(0) * 0x100 + addr;
+        found.push((key, t as f64 / 1000.0));
+    }
+    found.sort_by_key(|f| f.0);
+    found.into_iter().enumerate().map(|(i, (_, t))| (format!("Module {}", i + 1), t)).collect()
+}
+
+/// A temperature from a hwmon folder by its label ("edge", "junction", "mem").
+fn hwmon_temp(hw: &str, label: &str) -> Option<f64> {
+    (1..=8).find_map(|i| {
+        (read(&format!("{hw}/temp{i}_label")).as_deref() == Some(label))
+            .then(|| read_i64(&format!("{hw}/temp{i}_input")))
+            .flatten()
+            .map(|t| t as f64 / 1000.0)
+    })
 }
 
 fn page_size() -> f64 {

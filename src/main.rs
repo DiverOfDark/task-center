@@ -743,7 +743,8 @@ impl eframe::App for TaskCenter {
         let ctx = ui.ctx().clone();
         self.pull();
         // remember the window's size (not while maximized: then keep the size to go back to)
-        let (size, maximized) = ctx.input(|i| (i.viewport().inner_rect.map(|r| r.size()), i.viewport().maximized));
+        // (the drawing area, in points: on Wayland the window's inner_rect is never known)
+        let (size, maximized) = ctx.input(|i| (Some(i.viewport_rect().size()), i.viewport().maximized));
         if let Some(m) = maximized {
             self.maximized = m;
         }

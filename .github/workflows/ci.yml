@@ -16,6 +16,7 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y desktop-file-utils
       - run: cargo build --release --locked
       - run: cargo test --release --locked
       - run: cargo clippy --release --locked

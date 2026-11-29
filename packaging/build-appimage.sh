@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Packs a release build of Task Center into an AppImage.
 #   packaging/build-appimage.sh [path/to/task-center] [out-dir]
-# Needs curl; zsyncmake (package "zsync") makes the .zsync file for delta updates.
+# Needs curl and desktop-file-validate (package "desktop-file-utils"); zsyncmake (package "zsync") makes the .zsync file for delta updates.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -13,6 +13,8 @@ TOOLS="${TOOLS_DIR:-$ROOT/target/appimage-tools}"
 APPIMAGETOOL_VERSION="${APPIMAGETOOL_VERSION:-1.9.0}"
 
 [ -x "$BIN" ] || { echo "no binary at $BIN (run cargo build --release)" >&2; exit 1; }
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 
 APPDIR="$(mktemp -d)/AppDir"
 trap 'rm -rf "$(dirname "$APPDIR")"' EXIT

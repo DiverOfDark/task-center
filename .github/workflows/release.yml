@@ -26,7 +26,7 @@ jobs:
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME != Cargo.toml version $version"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: sudo apt-get update && sudo apt-get install -y zsync
+      - run: sudo apt-get update && sudo apt-get install -y zsync desktop-file-utils
       - run: cargo build --release --locked
       - name: Build AppImage
         run: ARCH=${{ matrix.arch }} packaging/build-appimage.sh target/release/task-center dist

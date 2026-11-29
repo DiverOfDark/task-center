@@ -51,6 +51,8 @@ pub enum Msg {
     NeedPassword(Elevate),
     /// SMART health of a disk read with smartctl (when UDisks isn't there)
     Health(String, crate::health::DiskHealth),
+    /// the memory slots, read from the firmware with dmidecode
+    MemorySlots(Vec<crate::dimm::Slot>),
     /// the answer to "Check for updates" from the menu
     UpdateChecked(Result<crate::update::Release, String>),
     /// a newer release is on GitHub
@@ -96,6 +98,8 @@ pub enum Then {
     Toast,
     /// the command is smartctl for this disk: turn its output into its health
     Smart(String),
+    /// the command is dmidecode: turn its output into the memory slots
+    Slots,
 }
 
 /// Sends `sig` to every pid that still is the same process. Gone processes are
@@ -299,6 +303,13 @@ fn run_as_root(e: &Elevate, prefix: &[&str]) -> Msg {
             Ok(()) => e.done.clone(),
             Err(err) => format!("Could not {}: {err}", e.what),
         }),
+        Then::Slots => match run_stdout(&a) {
+            Ok(out) => match crate::dimm::parse_dmidecode(&out) {
+                slots if !slots.is_empty() => Msg::MemorySlots(slots),
+                _ => Msg::Toast("The firmware doesn't list the memory slots".into()),
+            },
+            Err(err) => Msg::Toast(format!("Could not {}: {err}", e.what)),
+        },
         Then::Smart(disk) => match run_stdout(&a) {
             Ok(out) => match crate::health::from_smartctl(&out) {
                 Some(h) => Msg::Health(disk.clone(), h),
@@ -339,6 +350,34 @@ pub fn read_smart(disk: String, pending: &Pending, tx: Sender<Msg>, wake: impl F
             done: String::new(),
             error: None,
             then: Then::Smart(disk),
+        };
+        let toast = elevate(e, &tx);
+        drop(busy);
+        if let Some(t) = toast {
+            let _ = tx.send(Msg::Toast(t));
+        }
+        wake();
+    });
+}
+
+/// Reads the memory slots from the firmware (dmidecode, as root).
+pub fn read_slots(pending: &Pending, tx: Sender<Msg>, wake: impl Fn() + Send + 'static) {
+    let Some(dmidecode) = crate::util::which("dmidecode") else {
+        let _ = tx.send(Msg::Toast("dmidecode isn't installed (package dmidecode)".into()));
+        wake();
+        return;
+    };
+    let busy = pending.begin("slots", "Reading the memory slots…".into());
+    wake();
+    std::thread::spawn(move || {
+        let e = Elevate {
+            key: "slots".into(),
+            progress: "Reading the memory slots".into(),
+            what: "read the memory slots".into(),
+            argv: vec![dmidecode, "-q".into(), "-t".into(), "17".into()],
+            done: String::new(),
+            error: None,
+            then: Then::Slots,
         };
         let toast = elevate(e, &tx);
         drop(busy);

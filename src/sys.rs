@@ -56,6 +56,8 @@ pub struct StaticInfo {
     pub disks: Vec<DiskInfo>,
     pub nics: Vec<NicInfo>,
     pub gpus: Vec<GpuInfo>,
+    /// installed memory modules, from their SPD
+    pub modules: Vec<crate::dimm::Module>,
 }
 
 fn cpu_info() -> CpuInfo {
@@ -254,7 +256,8 @@ pub struct MemSnap {
     pub swaps: Vec<SwapArea>,
     /// zswap (compressed cache in front of swap): (RAM it uses, data it holds), when enabled
     pub zswap: Option<(f64, f64)>,
-    /// (module, °C) for memory modules with a sensor (DDR5 spd5118, DDR4 jc42)
+    /// (SPD device, °C) for memory modules with a sensor (DDR5 spd5118, DDR4 jc42),
+    /// keyed like dimm::Module::dev ("13-0051")
     pub module_temps: Vec<(String, f64)>,
 }
 
@@ -490,7 +493,7 @@ pub fn start(info: Arc<StaticInfo>, repaint: impl Fn() + Send + 'static, interva
 }
 
 pub fn load_static() -> StaticInfo {
-    StaticInfo { cpu: cpu_info(), disks: list_disks(), nics: list_nics(), gpus: list_gpus() }
+    StaticInfo { cpu: cpu_info(), disks: list_disks(), nics: list_nics(), gpus: list_gpus(), modules: crate::dimm::read_modules() }
 }
 
 struct ProcPrev {
@@ -1110,9 +1113,9 @@ fn mem() -> MemSnap {
 
 /// Temperatures of the memory modules that have a sensor: DDR5 (the spd5118
 /// driver) and DDR4 with a thermal sensor (jc42). Each module sits at its own
-/// SMBus address; they're numbered in that order ("Module 1", "Module 2").
+/// SMBus address, which ties it to the module's SPD.
 fn module_temps() -> Vec<(String, f64)> {
-    let mut found: Vec<(u32, f64)> = vec![];
+    let mut found: Vec<(String, f64)> = vec![];
     let Ok(dir) = fs::read_dir("/sys/class/hwmon") else { return vec![] };
     for e in dir.filter_map(|e| e.ok()) {
         let p = e.path();
@@ -1124,12 +1127,15 @@ fn module_temps() -> Vec<(String, f64)> {
         // device -> …/<bus>-00<addr>, e.g. 13-0051
         let dev = fs::read_link(p.join("device")).ok().and_then(|l| l.file_name().map(|f| f.to_string_lossy().to_string())).unwrap_or_default();
         let (bus, addr) = dev.split_once('-').unwrap_or(("0", "0"));
-        let addr = u32::from_str_radix(addr, 16).unwrap_or(0);
-        let key = bus.parse::<u32>().unwrap_or(0) * 0x100 + addr;
-        found.push((key, t as f64 / 1000.0));
+        let mut addr = u32::from_str_radix(addr, 16).unwrap_or(0);
+        // a DDR4 sensor (jc42) sits at 0x18+n, its module's SPD at 0x50+n
+        if name == "jc42" && (0x18..0x20).contains(&addr) {
+            addr = addr - 0x18 + 0x50;
+        }
+        found.push((format!("{bus}-{addr:04x}"), t as f64 / 1000.0));
     }
-    found.sort_by_key(|f| f.0);
-    found.into_iter().enumerate().map(|(i, (_, t))| (format!("Module {}", i + 1), t)).collect()
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
 }
 
 /// A temperature from a hwmon folder by its label ("edge", "junction", "mem").

@@ -47,6 +47,144 @@ pub struct Perf {
     pub smart_request: Option<String>,
     /// a smartctl read is running (no second click meanwhile)
     pub smart_busy: bool,
+    /// the memory slots from the firmware (read once with dmidecode, then saved)
+    pub slots: Option<Vec<crate::dimm::Slot>>,
+    /// the "read the slots" button was pressed; the window runs it
+    pub slots_request: std::cell::Cell<bool>,
+    pub slots_busy: bool,
+}
+
+/// One line of the memory module list: a slot (maybe empty) and what's in it.
+struct MemRow {
+    name: String,
+    empty: bool,
+    size: u64,
+    kind: String,
+    maker: String,
+    part: String,
+    /// the speed it runs at (firmware), its standard speed, its fastest profile
+    now: Option<u32>,
+    rated: Option<u32>,
+    profile: Option<(String, u32)>,
+    temp: Option<f64>,
+}
+
+/// The firmware's slots (when read) joined with the modules' own SPD data and
+/// temperatures; without the firmware's list, one row per module.
+fn memory_rows(info: &StaticInfo, slots: Option<&Vec<crate::dimm::Slot>>, temps: &[(String, f64)]) -> Vec<MemRow> {
+    let temp = |dev: &str| temps.iter().find(|t| t.0 == dev).map(|t| t.1);
+    let from_module = |m: &crate::dimm::Module, name: String| MemRow {
+        name,
+        empty: false,
+        size: m.size,
+        kind: format!("{} {}", m.kind, m.form),
+        maker: m.maker.clone(),
+        part: m.part.clone(),
+        now: None,
+        rated: m.jedec_mts,
+        profile: m.profile.clone(),
+        temp: temp(&m.dev),
+    };
+    let Some(slots) = slots else {
+        return info.modules.iter().map(|m| from_module(m, format!("Slot {}", m.position))).collect();
+    };
+    let mut unused: Vec<&crate::dimm::Module> = info.modules.iter().collect();
+    slots
+        .iter()
+        .map(|s| {
+            let name = if s.locator.is_empty() { s.bank.clone() } else { s.locator.clone() };
+            let Some(size) = s.size else {
+                return MemRow { name, empty: true, size: 0, kind: String::new(), maker: String::new(), part: String::new(), now: None, rated: None, profile: None, temp: None };
+            };
+            // its SPD twin: the same part number, else the next module in bus order
+            let i = unused.iter().position(|m| !s.part.is_empty() && m.part == s.part).or((!unused.is_empty()).then_some(0));
+            let mut row = match i.map(|i| unused.remove(i)) {
+                Some(m) => from_module(m, name),
+                None => MemRow {
+                    name,
+                    empty: false,
+                    size,
+                    kind: format!("{} {}", s.kind, s.form).trim().to_string(),
+                    maker: s.maker.clone(),
+                    part: s.part.clone(),
+                    now: None,
+                    rated: s.speed,
+                    profile: None,
+                    temp: None,
+                },
+            };
+            row.size = size;
+            row.now = s.configured;
+            row
+        })
+        .collect()
+}
+
+/// The module list: one card per slot. Returns whether "Read slot details" was pressed.
+fn modules_ui(ui: &mut Ui, rows: &[MemRow], w: f32, slots_known: bool, busy: bool) -> bool {
+    let mut pressed = false;
+    let card = ui.visuals().extreme_bg_color;
+    let border = ui.visuals().widgets.noninteractive.bg_stroke;
+    let weak = dim(ui);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Memory modules").font(FontId::new(16.0, bold())));
+        if !slots_known {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space((ui.available_width() - w).max(0.0));
+                if busy {
+                    ui.spinner();
+                } else if ui
+                    .small_button("Show slots and current speed")
+                    .on_hover_text("Slot names, empty slots and the speed the memory runs at come from the firmware (dmidecode). Reading it needs your password once; it's remembered.")
+                    .clicked()
+                {
+                    pressed = true;
+                }
+            });
+        }
+    });
+    ui.add_space(4.0);
+    for r in rows {
+        egui::Frame::new()
+            .fill(card)
+            .stroke(border)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(w - 26.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&r.name).font(FontId::new(14.5, bold())));
+                    if r.empty {
+                        ui.label(RichText::new("empty").color(weak));
+                        return;
+                    }
+                    ui.label(RichText::new(format!("{} {}", module_size(r.size), r.kind)).color(weak));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(t) = r.temp {
+                            ui.label(format!("{t:.0} °C"));
+                        }
+                    });
+                });
+                if r.empty {
+                    return;
+                }
+                let mut speed = vec![];
+                if let Some(n) = r.now {
+                    speed.push(format!("runs at {n} MT/s"));
+                }
+                if let Some(j) = r.rated {
+                    speed.push(format!("standard {j} MT/s"));
+                }
+                if let Some((p, s)) = &r.profile {
+                    speed.push(format!("{p} {s} MT/s"));
+                }
+                let who = format!("{} {}", r.maker, r.part).trim().to_string();
+                let line = [who, speed.join(" · ")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join("  ·  ");
+                ui.add(egui::Label::new(RichText::new(line).size(12.5).color(weak)).wrap());
+            });
+        ui.add_space(6.0);
+    }
+    pressed
 }
 
 /// What the disk page says about a drive's health.
@@ -112,6 +250,9 @@ impl Perf {
             smart: HashMap::new(),
             smart_request: None,
             smart_busy: false,
+            slots: crate::dimm::load_slots(&info.modules),
+            slots_request: std::cell::Cell::new(false),
+            slots_busy: false,
         }
     }
 
@@ -419,13 +560,15 @@ impl Perf {
             }
             Kind::Memory => {
                 let swap = s.mem.swap_total > 0.0;
+                let rows = memory_rows(info, self.slots.as_ref(), &s.mem.module_temps);
                 let extra = if s.mem.zram.is_empty() && s.mem.swaps.len() < 2 && s.mem.zswap.is_none() {
                     0.0
                 } else {
                     // section title + one card per zram device + swap list
                     60.0 + s.mem.zram.len() as f32 * 78.0 + if s.mem.zswap.is_some() { 56.0 } else { 0.0 } + 40.0 + s.mem.swaps.len() as f32 * 26.0
                 };
-                let h = (h - extra).max(360.0);
+                let modules_h = if rows.is_empty() { 0.0 } else { 50.0 + rows.iter().map(|r| if r.empty { 44.0 } else { 66.0 }).sum::<f32>() };
+                let h = (h - extra - modules_h).max(360.0);
                 let mh = if swap { (h - 26.0 * 3.0 - 60.0) * 0.68 } else { h - 26.0 * 2.0 - 60.0 };
                 self.block(ui, "Memory usage over 1 minute", &fmt_bytes(s.mem.total), w, mh, &one(self.h("mem"), d.color), s.mem.total, &st);
                 if swap {
@@ -437,6 +580,12 @@ impl Perf {
                 ui.label(RichText::new("Memory composition").size(13.5));
                 let t = s.mem.total.max(1.0);
                 graph::bar(ui, Vec2::new(w, 44.0), d.color, &[(s.mem.used / t, 0.45), (s.mem.dirty / t, 0.3), (s.mem.cached / t, 0.15)]);
+                if !rows.is_empty() {
+                    ui.add_space(16.0);
+                    if modules_ui(ui, &rows, w, self.slots.is_some(), self.slots_busy) {
+                        self.slots_request.set(true);
+                    }
+                }
                 if extra > 0.0 {
                     ui.add_space(16.0);
                     compression_ui(ui, &s.mem, w, d.color);
@@ -534,6 +683,17 @@ impl Perf {
                 st.big("Cached", fmt_bytes(m.cached), None);
                 st.big("Swap used", fmt_bytes(m.swap_used), Some((colors::SWAP, false)));
                 st.big("Swap available", fmt_bytes(m.swap_total - m.swap_used), None);
+                // the speed it runs at needs the firmware's list; the modules alone know their standard speed
+                let configured = self.slots.as_ref().and_then(|sl| sl.iter().filter_map(|x| x.configured).max());
+                let rated = info.modules.iter().filter_map(|x| x.jedec_mts).max();
+                match (configured, rated) {
+                    (Some(c), _) => st.big("Speed", format!("{c} MT/s"), None),
+                    (None, Some(r)) => st.big("Standard speed", format!("{r} MT/s"), None),
+                    _ => {}
+                }
+                if let Some(sl) = &self.slots {
+                    st.big("Slots used", format!("{} of {}", sl.iter().filter(|x| x.size.is_some()).count(), sl.len()), None);
+                }
                 if let Some(t) = hottest(&m.module_temps) {
                     st.big(if m.module_temps.len() > 1 { "Temperature (hottest)" } else { "Temperature" }, format!("{t:.0} °C"), None);
                 }
@@ -544,8 +704,8 @@ impl Perf {
                     st.big("Saved by zram", fmt_bytes((orig - used).max(0.0)), None);
                 }
                 st.detail("Total", fmt_bytes(m.total));
-                for (module, t) in &m.module_temps {
-                    st.detail(module, format!("{t:.0} °C"));
+                if let Some(first) = info.modules.first() {
+                    st.detail("Type", format!("{} {}", first.kind, first.form));
                 }
                 if m.module_temps.is_empty() {
                     st.detail("Temperature", "not reported: needs modules with a sensor and the spd5118 (DDR5) or jc42 (DDR4) kernel module".into());
@@ -1008,4 +1168,9 @@ fn used_of_total(used: f64, total: f64) -> String {
         (Some((un, uu)), Some((_, tu))) if uu == tu => format!("{un} / {t}"),
         _ => format!("{u} / {t}"),
     }
+}
+
+/// Module sizes as they're sold: "32 GB" (whole GiB), else the usual byte format.
+fn module_size(bytes: u64) -> String {
+    if bytes > 0 && bytes % (1 << 30) == 0 { format!("{} GB", bytes >> 30) } else { fmt_bytes(bytes as f64) }
 }

@@ -3,6 +3,7 @@
 mod actions;
 mod apps;
 mod desktop;
+mod dimm;
 mod graph;
 mod health;
 mod icons;
@@ -279,6 +280,12 @@ impl TaskCenter {
             match m {
                 Msg::Toast(t) => self.toasts.push((t, Instant::now())),
                 Msg::NeedPassword(e) => self.elevate = Some((e, String::new())),
+                Msg::MemorySlots(slots) => {
+                    let used = slots.iter().filter(|s| s.size.is_some()).count();
+                    self.toasts.push((format!("Read {} memory slots ({used} in use)", slots.len()), Instant::now()));
+                    dimm::save_slots(&self.info.modules, &slots);
+                    self.perf.slots = Some(slots);
+                }
                 Msg::Health(disk, h) => {
                     self.toasts.push((format!("Read the health of {disk}: {}", h.summary()), Instant::now()));
                     self.perf.smart.insert(disk, h);
@@ -799,9 +806,13 @@ impl eframe::App for TaskCenter {
                 Some(snap) => match self.tab {
                     Tab::Performance => {
                         self.perf.smart_busy = self.ctx.pending.any_starting_with("smart:");
+                        self.perf.slots_busy = self.ctx.pending.is_busy("slots");
                         self.perf.ui(ui, &snap, &self.info);
                         if let Some(disk) = self.perf.smart_request.take() {
                             actions::read_smart(disk, &self.ctx.pending, self.ctx.tx.clone(), self.ctx.waker());
+                        }
+                        if self.perf.slots_request.replace(false) {
+                            actions::read_slots(&self.ctx.pending, self.ctx.tx.clone(), self.ctx.waker());
                         }
                     }
                     Tab::Apps => self.apps.ui(ui, &snap, &self.search, &self.ctx),
@@ -981,6 +992,9 @@ fn self_test() {
     p.sync(&reduced);
     println!("hotplug: back to {} after removal", p.device_keys().len());
     let names: Vec<String> = snap2.info.disks.iter().map(|d| d.name.clone()).collect();
+    for m in &snap2.info.modules {
+        println!("module slot {} ({}): {} {} {} {} {} · {:?} MT/s · profile {:?}", m.position, m.dev, util::fmt_bytes(m.size as f64), m.kind, m.form, m.maker, m.part, m.jedec_mts, m.profile);
+    }
     let report = health::read_all(&names);
     println!("udisks: {}", report.udisks);
     for (name, h) in report.disks {

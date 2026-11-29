@@ -18,8 +18,11 @@ button at the top left.
 - **CPU**: one graph for all processors (*Overall*) or one per logical processor, with speed,
   temperature, uptime, caches, governor and frequency driver.
 - **Memory**: use over time and its composition, committed and cached memory, zram and zswap
-  (how much they hold and save), every swap area in the order it's used, and the temperature of
-  memory modules that have a sensor.
+  (how much they hold and save), every swap area in the order it's used, and the memory modules:
+  size, type, maker and part number, standard and XMP/EXPO speed, and temperature, read from
+  each module's own chip. **Show slots and current speed** adds the board's slot names, the
+  empty slots and the speed the memory actually runs at (in MT/s). That comes from the firmware
+  (`dmidecode`), needs your password once, and is remembered until the modules change.
 - **Disks**: active time, read and write speed, partitions with free space, temperature and
   [drive health](health.md).
 - **Network**: receive and send rates, totals, link speed and addresses.

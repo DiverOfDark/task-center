@@ -89,9 +89,11 @@ pub fn unescape_unit(name: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// A program's path: from PATH, then the sbin folders (Debian and Ubuntu leave
+/// those out of a normal user's PATH, but smartctl and dmidecode live there).
 pub fn which(program: &str) -> Option<String> {
     let path = std::env::var("PATH").unwrap_or_default();
-    for dir in path.split(':') {
+    for dir in path.split(':').chain(["/usr/local/sbin", "/usr/sbin", "/sbin"]) {
         let p = format!("{dir}/{program}");
         if fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) {
             return Some(p);

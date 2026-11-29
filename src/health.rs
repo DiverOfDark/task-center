@@ -316,7 +316,9 @@ fn udisks_ata(conn: &Connection, drive: &str) -> Option<Ata> {
 
 /// The arguments for `smartctl` (run as root) to read one disk.
 pub fn smartctl_argv(disk: &str) -> Vec<String> {
-    ["smartctl", "--json=c", "-a", &format!("/dev/{disk}")].iter().map(|s| s.to_string()).collect()
+    // a full path: pkexec doesn't look in /usr/sbin
+    let smartctl = crate::util::which("smartctl").unwrap_or_else(|| "smartctl".into());
+    [smartctl.as_str(), "--json=c", "-a", &format!("/dev/{disk}")].iter().map(|s| s.to_string()).collect()
 }
 
 /// Health from the output of `smartctl --json -a`; None when it has no SMART data.

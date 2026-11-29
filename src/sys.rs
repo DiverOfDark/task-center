@@ -353,6 +353,17 @@ pub struct FanSnap {
     pub label: String,
     pub chip: String,
     pub rpm: f64,
+    /// how hard the fan is driven: the PWM duty cycle, 0–255 (pwmN next to fanN)
+    pub pwm: Option<u8>,
+    /// who sets it (pwmN_enable): 0 full speed, 1 manual, 2 and up the chip's automatic modes
+    pub pwm_mode: Option<u8>,
+}
+
+impl FanSnap {
+    /// the duty cycle in %
+    pub fn duty(&self) -> Option<f64> {
+        self.pwm.map(|p| p as f64 / 255.0 * 100.0)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1259,7 +1270,9 @@ fn fans() -> Vec<FanSnap> {
                 continue;
             }
             let label = read(&format!("{p}/fan{i}_label")).unwrap_or(format!("Fan {i}"));
-            out.push(FanSnap { id: format!("{chip}-{i}"), label, chip: chip.clone(), rpm: rpm as f64 });
+            let pwm = read_u64(&format!("{p}/pwm{i}")).filter(|v| *v <= 255).map(|v| v as u8);
+            let pwm_mode = read_u64(&format!("{p}/pwm{i}_enable")).map(|v| v.min(255) as u8);
+            out.push(FanSnap { id: format!("{chip}-{i}"), label, chip: chip.clone(), rpm: rpm as f64, pwm, pwm_mode });
         }
     }
     out

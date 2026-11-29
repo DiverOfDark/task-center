@@ -318,6 +318,9 @@ impl Perf {
                     color: colors::FAN,
                 });
             }
+            if let Some(d) = f.duty() {
+                self.push(format!("{key}:duty"), d);
+            }
             self.push(key, f.rpm);
         }
         if let Some(b) = &s.battery {
@@ -361,8 +364,10 @@ impl Perf {
                 (g.name.clone(), format!("{}{t}", fmt_pct(gs.util.unwrap_or(0.0))))
             }
             Kind::Fan { id, chip, .. } => {
-                let rpm = s.fans.iter().find(|f| &f.id == id).map(|f| f.rpm).unwrap_or(0.0);
-                (format!("Fan · {chip}"), format!("{rpm:.0} RPM"))
+                let fan = s.fans.iter().find(|f| &f.id == id);
+                let rpm = fan.map(|f| f.rpm).unwrap_or(0.0);
+                let duty = fan.and_then(|f| f.duty()).map(|d| format!(" · {d:.0}%")).unwrap_or_default();
+                (format!("Fan · {chip}"), format!("{rpm:.0} RPM{duty}"))
             }
             Kind::Battery => {
                 let b = s.battery.clone();
@@ -641,10 +646,20 @@ impl Perf {
                 let total = g.mem_total.filter(|t| *t > 0.0).unwrap_or_else(|| graph::nice_max(&series, 256.0 * 1048576.0));
                 self.block(ui, "Memory usage", &fmt_bytes(total), w, avail * 0.30, &series, total, &st);
             }
-            Kind::Fan { .. } => {
+            Kind::Fan { id, .. } => {
                 let series = one(self.h(&d.key), d.color);
                 let max = graph::nice_max(&series, 1000.0);
-                self.block(ui, "Fan speed over 1 minute", &format!("{max:.0} RPM"), w, h - 26.0, &series, max, &st);
+                let has_duty = s.fans.iter().find(|f| &f.id == id).is_some_and(|f| f.pwm.is_some());
+                if has_duty {
+                    // speed on top, the power it's given below
+                    let gh = (h - 26.0 * 2.0 - 12.0) / 2.0;
+                    self.block(ui, "Fan speed over 1 minute", &format!("{max:.0} RPM"), w, gh, &series, max, &st);
+                    ui.add_space(12.0);
+                    let duty = one(self.h(&format!("{}:duty", d.key)), d.color);
+                    self.block(ui, "Fan power over 1 minute", "100%", w, gh, &duty, 100.0, &st);
+                } else {
+                    self.block(ui, "Fan speed over 1 minute", &format!("{max:.0} RPM"), w, h - 26.0, &series, max, &st);
+                }
             }
             Kind::Battery => {
                 self.block(ui, "Charge over 1 minute", "100%", w, h - 26.0, &one(self.h("battery"), d.color), 100.0, &st);
@@ -818,8 +833,26 @@ impl Perf {
                 st.detail("PCI slot", gi.slot.clone());
             }
             Kind::Fan { id, chip, .. } => {
-                let rpm = s.fans.iter().find(|f| &f.id == id).map(|f| f.rpm).unwrap_or(0.0);
+                let fan = s.fans.iter().find(|f| &f.id == id);
+                let rpm = fan.map(|f| f.rpm).unwrap_or(0.0);
                 st.big("Speed", format!("{rpm:.0} RPM"), None);
+                if let Some(f) = fan {
+                    if let Some(d) = f.duty() {
+                        st.big("Power", format!("{d:.0}%"), None);
+                        st.detail("Duty cycle", format!("{} of 255", f.pwm.unwrap_or(0)));
+                    }
+                    if let Some(m) = f.pwm_mode {
+                        let who = match m {
+                            0 => "Full speed (no control)".to_string(),
+                            1 => "Manual (a fixed setting)".to_string(),
+                            _ => format!("Automatic, by the board (mode {m})"),
+                        };
+                        st.detail("Controlled", who);
+                    }
+                    if f.pwm.is_none() {
+                        st.detail("Power", "not reported by this sensor chip".into());
+                    }
+                }
                 st.detail("Sensor chip", chip.clone());
             }
             Kind::Battery => {

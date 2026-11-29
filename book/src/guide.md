@@ -26,6 +26,9 @@ button at the top left.
 - **Disks**: active time, read and write speed, partitions with free space, temperature and
   [drive health](health.md).
 - **Network**: receive and send rates, totals, link speed and addresses.
+- **Fans**: speed in RPM and the power the board gives each fan (its PWM duty cycle, 0–100%),
+  both over the last minute, and whether the board controls it automatically or it's set by
+  hand.
 - **Graphics cards**: overall load, video encoder and decoder, memory use, clocks, power draw,
   fan, and temperatures (including graphics memory where the driver reports it).
 

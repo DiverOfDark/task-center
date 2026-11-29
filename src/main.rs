@@ -46,11 +46,18 @@ pub fn dim(ui: &egui::Ui) -> Color32 {
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct Settings {
     speed_ms: Option<u64>,
     tab: Option<String>,
     /// look for a new release on GitHub at start (default: yes)
     check_updates: Option<bool>,
+    perf: Option<perf::PerfState>,
+    apps: Option<apps::AppsState>,
+    services: Option<services::ServicesState>,
+    /// window size in points, and whether it was maximized
+    window: Option<[f32; 2]>,
+    maximized: Option<bool>,
 }
 
 fn settings_path() -> String {
@@ -120,6 +127,12 @@ struct TaskCenter {
     updating: bool,
     /// the version that was installed and runs after a restart
     updated: Option<String>,
+    /// window size and maximized state, as last seen
+    window: Option<[f32; 2]>,
+    maximized: bool,
+    /// the settings as last written, to write only when something changed
+    saved_json: String,
+    saved_at: Instant,
 }
 
 impl TaskCenter {
@@ -138,10 +151,22 @@ impl TaskCenter {
             Some("services") => Tab::Services,
             _ => Tab::Performance,
         };
+        let mut perf = perf::Perf::new(&info);
+        let mut apps = apps::Apps::new(info.gpus.iter().map(|g| (g.id.clone(), g.name.clone())).collect());
+        let mut services = services::Services::default();
+        if let Some(p) = settings.perf {
+            perf.restore(p);
+        }
+        if let Some(a) = settings.apps {
+            apps.restore(a);
+        }
+        if let Some(sv) = settings.services {
+            services.restore(sv);
+        }
         TaskCenter {
-            perf: perf::Perf::new(&info),
-            apps: apps::Apps::new(info.gpus.iter().map(|g| (g.id.clone(), g.name.clone())).collect()),
-            services: services::Services::default(),
+            perf,
+            apps,
+            services,
             info,
             ctx: Ctx { tx, pending: actions::Pending::default(), egui: cc.egui_ctx.clone(), shared: shared.clone() },
             shared,
@@ -167,25 +192,51 @@ impl TaskCenter {
             update: None,
             updating: false,
             updated: None,
+            window: settings.window,
+            maximized: settings.maximized.unwrap_or(false),
+            saved_json: String::new(),
+            saved_at: Instant::now(),
         }
     }
 
-    fn save_settings(&self) {
-        let s = Settings {
+    fn settings(&self) -> Settings {
+        Settings {
             speed_ms: Some(self.speed_ms),
-            tab: Some(match self.tab {
-                Tab::Performance => "performance",
-                Tab::Apps => "apps",
-                Tab::Services => "services",
-            }
-            .into()),
+            tab: Some(
+                match self.tab {
+                    Tab::Performance => "performance",
+                    Tab::Apps => "apps",
+                    Tab::Services => "services",
+                }
+                .into(),
+            ),
             check_updates: Some(self.check_updates),
-        };
+            perf: Some(self.perf.state()),
+            apps: Some(self.apps.state()),
+            services: Some(self.services.state()),
+            window: self.window,
+            maximized: Some(self.maximized),
+        }
+    }
+
+    /// Writes the settings file if anything changed since the last write.
+    fn save_settings(&mut self) {
+        if std::env::var_os("TASK_CENTER_SHOT").is_some() {
+            return; // a screenshot run must not change the user's settings
+        }
+        let json = serde_json::to_string_pretty(&self.settings()).unwrap_or_default();
+        if json == self.saved_json {
+            return;
+        }
         let path = settings_path();
         if let Some(dir) = std::path::Path::new(&path).parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(path, serde_json::to_string(&s).unwrap_or_default());
+        // write and rename, so a crash mid-write can't leave a broken file
+        let tmp = format!("{path}.tmp");
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            self.saved_json = json;
+        }
     }
 
     fn pull(&mut self) {
@@ -691,6 +742,19 @@ impl eframe::App for TaskCenter {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pull();
+        // remember the window's size (not while maximized: then keep the size to go back to)
+        let (size, maximized) = ctx.input(|i| (i.viewport().inner_rect.map(|r| r.size()), i.viewport().maximized));
+        if let Some(m) = maximized {
+            self.maximized = m;
+        }
+        if let Some(sz) = size.filter(|_| !self.maximized).filter(|s| s.x >= 200.0 && s.y >= 200.0) {
+            self.window = Some([sz.x.round(), sz.y.round()]);
+        }
+        // sorting, tabs, expanded rows…: saved a moment after they change
+        if self.saved_at.elapsed() > Duration::from_secs(2) {
+            self.saved_at = Instant::now();
+            self.save_settings();
+        }
         self.shortcuts(&ctx);
         if self.tab == Tab::Performance && !self.paused {
             // keep drawing so the graphs glide smoothly between samples
@@ -997,10 +1061,12 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../data/icon-256.png")).ok();
+    let settings = load_settings();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_app_id(APP_ID)
-        .with_inner_size([1280.0, 820.0])
+        .with_inner_size(settings.window.unwrap_or([1280.0, 820.0]))
+        .with_maximized(settings.maximized.unwrap_or(false))
         .with_min_inner_size([420.0, 400.0]);
     if let Some(icon) = icon {
         viewport = viewport.with_icon(Arc::new(icon));

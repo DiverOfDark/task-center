@@ -26,11 +26,13 @@ pub struct DiskHealth {
     pub facts: Vec<(String, String)>,
     /// "UDisks" or "smartctl"
     pub source: &'static str,
+    /// the drive's temperature as SMART reports it, in °C
+    pub temp: Option<f64>,
 }
 
 impl DiskHealth {
     fn new(source: &'static str) -> Self {
-        DiskHealth { level: Level::Good, problems: vec![], facts: vec![], source }
+        DiskHealth { level: Level::Good, problems: vec![], facts: vec![], source, temp: None }
     }
     pub fn label(&self) -> &'static str {
         match self.level {
@@ -107,12 +109,17 @@ struct Ata {
 fn hours(h: u64) -> String {
     let days = h / 24;
     if days >= 365 {
-        format!("{h} hours ({:.1} years)", days as f64 / 365.0)
+        format!("{:.1} years ({h} h)", days as f64 / 365.0)
     } else if days > 0 {
-        format!("{h} hours ({days} days)")
+        format!("{days} days ({h} h)")
     } else {
         format!("{h} hours")
     }
+}
+
+/// SMART reports Kelvin; 0 means unknown
+fn kelvin(k: f64) -> Option<f64> {
+    (k > 200.0).then(|| k - 273.15)
 }
 
 fn nvme_health(d: Nvme, source: &'static str) -> DiskHealth {
@@ -242,9 +249,13 @@ fn read_one(conn: &Connection, name: &str) -> Option<DiskHealth> {
         return None;
     }
     if prop::<u64>(conn, &drive, "org.freedesktop.UDisks2.NVMe.Controller", "SmartUpdated").is_some_and(|t| t > 0) {
-        return Some(nvme_health(udisks_nvme(conn, &drive), "UDisks"));
+        let mut h = nvme_health(udisks_nvme(conn, &drive), "UDisks");
+        h.temp = prop::<u16>(conn, &drive, "org.freedesktop.UDisks2.NVMe.Controller", "SmartTemperature").and_then(|k| kelvin(k as f64));
+        return Some(h);
     }
-    udisks_ata(conn, &drive).map(|d| ata_health(d, "UDisks"))
+    let mut h = udisks_ata(conn, &drive).map(|d| ata_health(d, "UDisks"))?;
+    h.temp = prop::<f64>(conn, &drive, "org.freedesktop.UDisks2.Drive.Ata", "SmartTemperature").and_then(kelvin);
+    Some(h)
 }
 
 fn udisks_nvme(conn: &Connection, drive: &str) -> Nvme {
@@ -311,6 +322,12 @@ pub fn smartctl_argv(disk: &str) -> Vec<String> {
 /// Health from the output of `smartctl --json -a`; None when it has no SMART data.
 pub fn from_smartctl(json: &str) -> Option<DiskHealth> {
     let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let mut h = from_smartctl_value(&v)?;
+    h.temp = v["temperature"]["current"].as_f64().filter(|t| *t > 0.0);
+    Some(h)
+}
+
+fn from_smartctl_value(v: &serde_json::Value) -> Option<DiskHealth> {
     let n = |x: &serde_json::Value| x.as_u64();
     if let Some(log) = v.get("nvme_smart_health_information_log") {
         let bits = log["critical_warning"].as_u64().unwrap_or(0);
@@ -363,13 +380,15 @@ mod tests {
 
     #[test]
     fn smartctl_nvme() {
-        let j = r#"{"nvme_smart_health_information_log":{"critical_warning":4,"available_spare":100,
+        let j = r#"{"temperature":{"current":41},"nvme_smart_health_information_log":{"critical_warning":4,"available_spare":100,
             "available_spare_threshold":10,"percentage_used":7,"power_on_hours":9834,"media_errors":0,
             "unsafe_shutdowns":18,"power_cycles":620}}"#;
         let h = from_smartctl(j).unwrap();
         assert_eq!(h.level, Level::Failing);
         assert_eq!(h.summary(), "Failing: the drive reports degraded reliability");
         assert!(h.facts.iter().any(|f| f.0 == "Rated life used" && f.1 == "7%"));
+        assert!(h.facts.iter().any(|f| f.0 == "Powered on" && f.1 == "1.1 years (9834 h)"));
+        assert_eq!(h.temp, Some(41.0));
     }
 
     #[test]

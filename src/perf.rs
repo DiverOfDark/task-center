@@ -57,7 +57,30 @@ enum HealthCard {
     Unknown { why: String, disk: String, smartctl: bool, busy: bool },
 }
 
+/// What the Performance tab remembers between runs.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PerfState {
+    /// the device shown (cpu, mem, disk:sda, …)
+    device: Option<String>,
+    cpu_overall: Option<bool>,
+    sidebar: Option<bool>,
+}
+
 impl Perf {
+    pub fn state(&self) -> PerfState {
+        PerfState { device: Some(self.selected.clone()), cpu_overall: Some(self.cpu_overall), sidebar: Some(self.sidebar) }
+    }
+    pub fn restore(&mut self, s: PerfState) {
+        // TASK_CENTER_DEVICE (for screenshots) wins over the remembered device
+        if let Some(d) = s.device.filter(|_| std::env::var_os("TASK_CENTER_DEVICE").is_none()) {
+            // a device that's gone (unplugged disk) falls back to the CPU on its own
+            self.selected = d;
+        }
+        self.cpu_overall = s.cpu_overall.unwrap_or(self.cpu_overall);
+        self.sidebar = s.sidebar.unwrap_or(self.sidebar);
+    }
+
     /// A disk's health: from UDisks, else from an earlier smartctl read.
     fn disk_health(&self, s: &Snapshot, disk: &str) -> Option<crate::health::DiskHealth> {
         s.health.disks.get(disk).or_else(|| self.smart.get(disk)).cloned()
@@ -179,8 +202,9 @@ impl Perf {
                 let Some(di) = info.disks.iter().find(|x| &x.name == name) else { return ("Removed".into(), String::new()) };
                 let x = s.disks.get(&di.name);
                 let busy = x.map(|x| x.busy).unwrap_or(0.0);
-                let t = x.and_then(|x| x.temp).map(|t| format!(" ({t:.0} °C)")).unwrap_or_default();
-                let h = self.disk_health(s, &di.name).map(|h| format!(" · {}", h.label())).unwrap_or_default();
+                let health = self.disk_health(s, &di.name);
+                let t = x.and_then(|x| x.temp).or(health.as_ref().and_then(|h| h.temp)).map(|t| format!(" ({t:.0} °C)")).unwrap_or_default();
+                let h = health.map(|h| format!(" · {}", h.label())).unwrap_or_default();
                 (format!("{} · {}", di.kind, di.model), format!("{}{t}{h}", fmt_pct(busy)))
             }
             Kind::Net(name) => {
@@ -523,7 +547,10 @@ impl Perf {
             Kind::Disk(name) => {
                 let Some(di) = info.disks.iter().find(|x| &x.name == name) else { return };
                 let x = s.disks.get(&di.name).cloned().unwrap_or_default();
-                st.health = Some(match self.disk_health(s, &di.name) {
+                let health = self.disk_health(s, &di.name);
+                // without the drivetemp module the kernel has no SATA temperature; SMART has it
+                let smart_temp = health.as_ref().and_then(|h| h.temp).filter(|_| x.temp.is_none());
+                st.health = Some(match health {
                     Some(h) => HealthCard::Known(h),
                     None => HealthCard::Unknown {
                         why: if s.health.udisks {
@@ -561,11 +588,13 @@ impl Perf {
                     if let Some(m) = x.temp_max_sensor.filter(|m| *m > t + 0.5) {
                         st.big("Hottest sensor", format!("{m:.0} °C"), None);
                     }
+                } else if let Some(t) = smart_temp {
+                    st.big("Temperature (SMART)", format!("{t:.0} °C"), None);
                 }
                 st.detail("Capacity", fmt_bytes(di.size as f64));
                 st.detail("Partitions", x.parts.len().to_string());
-                if x.temp.is_none() && di.kind != "NVMe" {
-                    st.detail("Temperature", "not reported (needs the drivetemp module)".into());
+                if x.temp.is_none() && smart_temp.is_none() {
+                    st.detail("Temperature", "not reported: load the drivetemp kernel module, or install udisks2".into());
                 }
                 st.detail("Type", di.kind.clone());
                 st.detail("Device", format!("/dev/{}", di.name));
@@ -847,13 +876,7 @@ impl Stats {
             }
         });
         ui.add_space(18.0);
-        egui::Grid::new("details").num_columns(2).spacing([16.0, 4.0]).min_row_height(20.0).show(ui, |ui| {
-            for (k, v) in &self.details {
-                ui.label(RichText::new(format!("{k}:")).color(dim(ui)));
-                ui.add(egui::Label::new(v).truncate());
-                ui.end_row();
-            }
-        });
+        kv_rows(ui, self.details.iter().map(|(k, v)| (format!("{k}:"), v.clone())), 0.42);
         let _ = (Stroke::NONE, StrokeKind::Inside);
         smart
     }
@@ -884,13 +907,7 @@ fn health_card(ui: &mut Ui, h: &crate::health::DiskHealth) {
             }
             if !h.facts.is_empty() {
                 ui.add_space(4.0);
-                egui::Grid::new("health-facts").num_columns(2).spacing([16.0, 3.0]).show(ui, |ui| {
-                    for (k, v) in &h.facts {
-                        ui.label(RichText::new(k).color(dim(ui)));
-                        ui.label(v);
-                        ui.end_row();
-                    }
-                });
+                kv_rows(ui, h.facts.iter().cloned(), 0.48);
             }
             let from = if h.source == "UDisks" { "From SMART, read by UDisks" } else { "From SMART, read with smartctl when you asked" };
             ui.label(RichText::new(from).size(12.0).color(dim(ui)));
@@ -929,4 +946,26 @@ fn unknown_health_card(ui: &mut Ui, why: &str, smartctl: bool, busy: bool) -> bo
             }
         });
     pressed
+}
+
+/// Label/value rows that fit the width they're given: the label column takes
+/// `label_share` of it and both columns wrap instead of running off the edge.
+fn kv_rows(ui: &mut Ui, rows: impl Iterator<Item = (String, String)>, label_share: f32) {
+    let width = ui.available_width();
+    let label_w = (width * label_share).floor();
+    let gap = 12.0;
+    let color = dim(ui);
+    ui.spacing_mut().item_spacing.y = 4.0;
+    for (k, v) in rows {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(Vec2::new(label_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(label_w);
+                ui.add(egui::Label::new(RichText::new(k).color(color)).wrap());
+            });
+            ui.allocate_ui_with_layout(Vec2::new((width - label_w - gap).max(40.0), 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.add(egui::Label::new(v).wrap());
+            });
+        });
+    }
 }

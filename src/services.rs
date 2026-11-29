@@ -12,7 +12,7 @@ use crate::sys::{Snapshot, Unit};
 use crate::util::fmt_bytes;
 use crate::{Ctx, dim, heavy};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Filter {
     All,
     Running,
@@ -20,7 +20,7 @@ enum Filter {
     Stopped,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum SortCol {
     Name,
     Pid,
@@ -58,6 +58,28 @@ pub struct Services {
     /// row order shown last frame; kept while the pointer is over the list
     order: HashMap<String, usize>,
     freeze: bool,
+}
+
+/// What the Services tab remembers between runs.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ServicesState {
+    user: Option<bool>,
+    filter: Option<Filter>,
+    sort: Option<SortCol>,
+    descending: Option<bool>,
+}
+
+impl Services {
+    pub fn state(&self) -> ServicesState {
+        ServicesState { user: Some(self.user), filter: Some(self.filter), sort: Some(self.sort), descending: Some(self.descending) }
+    }
+    pub fn restore(&mut self, s: ServicesState) {
+        self.user = s.user.unwrap_or(self.user);
+        self.filter = s.filter.unwrap_or(self.filter);
+        self.sort = s.sort.unwrap_or(self.sort);
+        self.descending = s.descending.unwrap_or(self.descending);
+    }
 }
 
 impl Default for Services {

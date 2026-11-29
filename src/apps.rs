@@ -112,7 +112,7 @@ impl Node {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum SortCol {
     Name,
     Pid,
@@ -162,7 +162,48 @@ pub struct Apps {
     freeze: bool,
 }
 
+/// What the Apps tab remembers between runs.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AppsState {
+    sort: Option<SortCol>,
+    descending: Option<bool>,
+    /// open rows: groups and apps (not single processes, their keys change every run)
+    expanded: Option<Vec<String>>,
+}
+
 impl Apps {
+    pub fn state(&self) -> AppsState {
+        let mut expanded: Vec<String> = self
+            .expanded
+            .iter()
+            // process rows are "p<pid>-<start>"
+            .filter(|k| !(k.starts_with('p') && k[1..].starts_with(|c: char| c.is_ascii_digit())))
+            .cloned()
+            .collect();
+        expanded.sort();
+        AppsState { sort: Some(self.sort), descending: Some(self.descending), expanded: Some(expanded) }
+    }
+
+    pub fn restore(&mut self, s: AppsState) {
+        if let Some(sort) = s.sort {
+            // a per-GPU column only while that GPU is still there
+            let gpus = self.gpu_names.len();
+            let ok = match sort {
+                SortCol::GpuN(i) | SortCol::GpuMemN(i) => i < gpus,
+                SortCol::Gpu | SortCol::GpuMem => self.has_gpu,
+                _ => true,
+            };
+            if ok {
+                self.sort = sort;
+                self.descending = s.descending.unwrap_or(self.descending);
+            }
+        }
+        if let Some(e) = s.expanded {
+            self.expanded = e.into_iter().collect();
+        }
+    }
+
     /// `gpus`: (card id, name) of each graphics card, in the Performance tab's order
     pub fn new(gpus: Vec<(String, String)>) -> Self {
         let gpu_ids: Vec<String> = gpus.iter().map(|g| g.0.clone()).collect();

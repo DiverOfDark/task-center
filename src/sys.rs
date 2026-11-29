@@ -59,8 +59,14 @@ pub struct StaticInfo {
 }
 
 fn cpu_info() -> CpuInfo {
+    // lscpu below knows better; this covers systems without it
+    let model = fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| l.strip_prefix("model name").and_then(|r| r.split_once(':')).map(|(_, v)| v.trim().to_string())))
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| "Processor".into());
     let mut c = CpuInfo {
-        model: "Processor".into(),
+        model,
         sockets: 1,
         threads: num_cpus(),
         governor: read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor").unwrap_or("–".into()),

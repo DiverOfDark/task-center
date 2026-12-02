@@ -100,8 +100,8 @@ struct TaskCenter {
     shared: Arc<sys::Shared>,
     snap: Option<Arc<sys::Snapshot>>,
     last_seq: u64,
-    arrived: Option<Instant>,
-    sample_gap: f64,
+    /// paces the scrolling of the graphs between samples
+    glide: graph::Glide,
     tab: Tab,
     perf: perf::Perf,
     apps: apps::Apps,
@@ -175,8 +175,7 @@ impl TaskCenter {
             shared,
             snap: None,
             last_seq: 0,
-            arrived: None,
-            sample_gap: speed_ms as f64 / 1000.0,
+            glide: graph::Glide::new(speed_ms as f64 / 1000.0),
             tab,
             toasts: vec![],
             rx,
@@ -249,12 +248,7 @@ impl TaskCenter {
             if s.seq != self.last_seq && !self.paused {
                 self.last_seq = s.seq;
                 let now = Instant::now();
-                if let Some(prev) = self.arrived {
-                    // measured time between samples, eased so one late sample doesn't jerk the speed
-                    let gap = now.duration_since(prev).as_secs_f64().clamp(0.1, 10.0);
-                    self.sample_gap = self.sample_gap * 0.7 + gap * 0.3;
-                }
-                self.arrived = Some(now);
+                self.glide.sample(self.started.elapsed().as_secs_f64(), self.speed_ms as f64 / 1000.0);
                 if !Arc::ptr_eq(&s.info, &self.info) {
                     // a disk or network card was plugged in or removed
                     let old = self.info.clone();
@@ -330,11 +324,7 @@ impl TaskCenter {
             }
         }
         self.toasts.retain(|(_, t)| t.elapsed() < Duration::from_secs(4));
-        if !self.paused {
-            if let Some(a) = self.arrived {
-                self.perf.phase = (a.elapsed().as_secs_f64() / self.sample_gap.max(0.1)).min(1.0);
-            }
-        }
+        self.perf.scroll = self.glide.frame(self.started.elapsed().as_secs_f64(), self.paused);
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
@@ -363,6 +353,7 @@ impl TaskCenter {
                     for (ms, label) in [(500, "Very fast (½ second)"), (1000, "Fast (1 second)"), (2000, "Normal (2 seconds)"), (4000, "Slow (4 seconds)")] {
                         if ui.radio(self.speed_ms == ms, label).clicked() {
                             self.speed_ms = ms;
+                            self.glide.set_pace(ms as f64 / 1000.0);
                             self.shared.interval_ms.store(ms, Ordering::Relaxed);
                             self.ctx.poke();
                             self.save_settings();

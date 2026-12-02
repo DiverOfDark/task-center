@@ -289,6 +289,44 @@ impl Apps {
             i += 1;
         }
 
+        // What an app started belongs to it, also when it sits in a cgroup of its own
+        // (an app that puts its helpers into their own scopes or slices): a process
+        // that is in no app by itself goes to the nearest ancestor that is in one.
+        let apps_own: Vec<usize> = apps.iter().map(|a| a.3.len()).collect();
+        let mut owner: HashMap<i32, (bool, usize)> = HashMap::new(); // pid -> (is an AppImage, index)
+        for (i, a) in apps.iter().enumerate() {
+            owner.extend(a.3.iter().map(|p| (*p, (false, i))));
+        }
+        for (i, a) in appimages.iter().enumerate() {
+            owner.extend(a.1.iter().map(|p| (*p, (true, i))));
+        }
+        for p in &s.procs {
+            if app_of.contains(&p.pid) {
+                continue;
+            }
+            // up the parents, until one is in an app, or init or the user's systemd is reached
+            let mut chain = vec![p.pid];
+            let mut found = None;
+            let mut at = p.ppid;
+            while chain.len() < 64 && at > 1 && !user_managers.contains(&at) && !chain.contains(&at) {
+                if let Some(o) = owner.get(&at) {
+                    found = Some(*o);
+                    break;
+                }
+                // a parent in a container is not in an app, and neither are its children
+                let Some(parent) = by_pid.get(&at).filter(|q| !app_of.contains(&q.pid)) else { break };
+                chain.push(at);
+                at = parent.ppid;
+            }
+            if let Some((appimage, i)) = found {
+                for pid in chain {
+                    app_of.insert(pid);
+                    owner.insert(pid, (appimage, i));
+                    if appimage { appimages[i].1.push(pid) } else { apps[i].3.push(pid) }
+                }
+            }
+        }
+
         let proc_node = |p: &Proc| {
             let mut n = Node::new(Kind::Proc, format!("p{}-{}", p.pid, p.started as u64), p.name.clone());
             n.pid = p.pid;
@@ -334,7 +372,7 @@ impl Apps {
         let mut group_flatpak = Node::new(Kind::Group, "flatpaks".into(), "Flatpak apps".into());
         let mut group_appimage = Node::new(Kind::Group, "appimages".into(), "AppImages".into());
         let mut group_containers = Node::new(Kind::Group, "containers".into(), "Containers".into());
-        for (id, name, icon, pids) in &apps {
+        for ((id, name, icon, pids), own) in apps.iter().zip(apps_own) {
             let mut a = Node::new(Kind::App, format!("a-{id}"), name.clone());
             a.icon = icon.clone();
             a.pids = pids.clone();
@@ -343,8 +381,9 @@ impl Apps {
             for c in a.children.clone() {
                 a.add(&c);
             }
-            let flatpak = pids.iter().any(|p| by_pid[p].app_unit.as_deref().is_some_and(|u| u.starts_with("app-flatpak-")));
-            let appimage = pids.iter().any(|p| by_pid[p].appimage.is_some());
+            // what kind of app it is, is told by its own processes, not by the ones it started
+            let flatpak = pids[..own].iter().any(|p| by_pid[p].app_unit.as_deref().is_some_and(|u| u.starts_with("app-flatpak-")));
+            let appimage = pids[..own].iter().any(|p| by_pid[p].appimage.is_some());
             if flatpak {
                 group_flatpak.children.push(a);
             } else if appimage {
@@ -973,5 +1012,73 @@ fn state_name(c: char) -> &'static str {
         'Z' => "Zombie",
         'I' => "Idle",
         _ => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn proc(pid: i32, ppid: i32, name: &str) -> Proc {
+        Proc { pid, ppid, name: name.into(), per_gpu: vec![], ..Default::default() }
+    }
+
+    /// the names of the groups, apps and processes above `pid`, outermost first
+    fn path_to(nodes: &[Node], pid: i32) -> Option<Vec<String>> {
+        for n in nodes {
+            if n.kind == Kind::Proc && n.pid == pid {
+                return Some(vec![]);
+            }
+            if let Some(mut path) = path_to(&n.children, pid) {
+                path.insert(0, n.name.clone());
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn what_an_app_started_belongs_to_it() {
+        let mut editor = proc(100, 10, "editor");
+        editor.appimage = Some(Arc::from("/tmp/.mount_editor"));
+        let mut boxed = proc(300, 10, "conmon");
+        boxed.container = Some(("Podman", Arc::from("abc")));
+        let procs = vec![
+            proc(1, 0, "systemd"),
+            proc(10, 1, "systemd"), // the user's own
+            editor,
+            proc(101, 100, "agent"),   // started by the app, but moved to a cgroup of its own
+            proc(102, 101, "bash"),    // and what that one started
+            proc(200, 10, "daemon"),   // started by nobody's app
+            proc(201, 200, "worker"),
+            boxed,
+            proc(301, 300, "outside"), // its parent is in a container, itself it isn't
+        ];
+        let mut apps = Apps::new(vec![]);
+        apps.ingest(&Snapshot { procs, ..Default::default() });
+        let path = |pid| path_to(&apps.roots, pid).unwrap().join(" > ");
+        assert_eq!(path(100), "AppImages > editor");
+        assert_eq!(path(101), "AppImages > editor > editor");
+        assert_eq!(path(102), "AppImages > editor > editor > agent");
+        assert_eq!(path(200), "Processes");
+        assert_eq!(path(201), "Processes > daemon");
+        assert_eq!(path(301), "Processes");
+        let app = apps.roots.iter().flat_map(|g| &g.children).find(|n| n.name == "editor").unwrap();
+        assert_eq!(app.pids, vec![100, 101, 102]);
+    }
+
+    /// Where this test's own process is shown: `cargo test -- --ignored --nocapture where_am_i`.
+    /// Started from a terminal or an editor, it should be inside that app.
+    #[test]
+    #[ignore]
+    fn where_am_i() {
+        let shared = crate::sys::start(Arc::new(crate::sys::load_static()), || {}, 500);
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let snap = crate::sys::lock(&shared.latest).clone().expect("snapshot");
+        shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut apps = Apps::new(vec![]);
+        apps.ingest(&snap);
+        println!("this test: {}", path_to(&apps.roots, std::process::id() as i32).unwrap().join(" > "));
     }
 }

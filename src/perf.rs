@@ -37,9 +37,9 @@ pub struct Perf {
     selected: String,
     cpu_overall: bool,
     hist: HashMap<String, History>,
-    tick: u64,
     /// 0..1: how far we are between the last sample and the next one
-    pub phase: f64,
+    /// where the graphs are between two samples
+    pub scroll: graph::Scroll,
     devs: Vec<Dev>,
     /// SMART health read with smartctl, for systems without UDisks
     pub smart: HashMap<String, crate::health::DiskHealth>,
@@ -244,8 +244,7 @@ impl Perf {
             selected,
             cpu_overall: false,
             hist: HashMap::new(),
-            tick: 0,
-            phase: 0.0,
+            scroll: graph::Scroll { pos: 0.0, phase: 0.0 },
             devs,
             smart: HashMap::new(),
             smart_request: None,
@@ -272,8 +271,8 @@ impl Perf {
         self.devs.iter().map(|d| d.key.clone()).collect()
     }
 
-    fn t(&self) -> f64 {
-        self.tick as f64 + self.phase.clamp(0.0, 0.999)
+    fn t(&self) -> graph::Scroll {
+        self.scroll
     }
 
     fn h(&self, key: &str) -> &History {
@@ -286,7 +285,6 @@ impl Perf {
     }
 
     pub fn ingest(&mut self, s: &Snapshot) {
-        self.tick += 1;
         self.push("cpu".into(), s.cpu.total);
         for (i, v) in s.cpu.per.iter().enumerate() {
             self.push(format!("cpu{i}"), *v);

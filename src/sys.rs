@@ -707,6 +707,9 @@ pub fn start(info: Arc<StaticInfo>, repaint: impl Fn() + Send + 'static, interva
             *lock(&sh.latest) = Some(Arc::new(snap));
             repaint();
             pace(sh, Source::Sampler, t0, Duration::from_millis(sh.interval_ms.load(Ordering::Relaxed)), true, Some(&sh.poke));
+            // a sample asked for right after another would measure usage over a few
+            // milliseconds, which reads as a spike of 100%
+            nap(sh, Duration::from_millis(250).saturating_sub(t0.elapsed()), None);
         }
     });
     shared

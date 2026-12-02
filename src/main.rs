@@ -84,7 +84,7 @@ impl Ctx {
         self.egui.request_repaint();
     }
     pub fn poke(&self) {
-        self.shared.poke.store(true, Ordering::Relaxed);
+        self.shared.wake();
     }
     pub fn waker(&self) -> impl Fn() + Send + 'static {
         let c = self.egui.clone();
@@ -134,6 +134,8 @@ struct TaskCenter {
     /// the settings as last written, to write only when something changed
     saved_json: String,
     saved_at: Instant,
+    /// reader crashes already reported
+    seen_restarts: u64,
 }
 
 impl TaskCenter {
@@ -197,6 +199,7 @@ impl TaskCenter {
             maximized: settings.maximized.unwrap_or(false),
             saved_json: String::new(),
             saved_at: Instant::now(),
+            seen_restarts: 0,
         }
     }
 
@@ -241,7 +244,7 @@ impl TaskCenter {
     }
 
     fn pull(&mut self) {
-        let latest = self.shared.latest.lock().unwrap().clone();
+        let latest = sys::lock(&self.shared.latest).clone();
         if let Some(s) = latest {
             if s.seq != self.last_seq && !self.paused {
                 self.last_seq = s.seq;
@@ -275,6 +278,14 @@ impl TaskCenter {
                 self.services.ingest(&s);
                 self.snap = Some(s);
             }
+        }
+        let restarts = self.shared.restarts.load(Ordering::Relaxed);
+        if restarts != self.seen_restarts {
+            // said once: a reader that keeps crashing shows up in the "numbers are old" bar
+            if self.seen_restarts == 0 {
+                self.toasts.push(("A data reader crashed and was started again".into(), Instant::now()));
+            }
+            self.seen_restarts = restarts;
         }
         while let Ok(m) = self.rx.try_recv() {
             match m {
@@ -553,6 +564,34 @@ impl TaskCenter {
         });
     }
 
+    /// Says so when a reader has stopped delivering, instead of showing old numbers as current.
+    fn stale_bar(&mut self, ui: &mut egui::Ui) {
+        if self.paused {
+            return;
+        }
+        let stale = self.shared.stale();
+        if stale.is_empty() {
+            return;
+        }
+        let text = match stale.iter().find(|(src, _)| *src == sys::Source::Sampler) {
+            // without the sampler nothing on screen is current
+            Some((_, age)) => {
+                let stage = self.shared.stage();
+                let waiting = if stage.is_empty() { String::new() } else { format!(" Still waiting to read {stage}.") };
+                format!("These numbers are {} seconds old.{waiting}", age.as_secs())
+            }
+            None => stale
+                .iter()
+                .map(|(src, age)| format!("{} numbers are {} seconds old", src.label(), age.as_secs()))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        };
+        let fill = Color32::from_rgba_unmultiplied(229, 165, 10, if ui.visuals().dark_mode { 70 } else { 60 });
+        egui::Panel::top("stale").frame(egui::Frame::new().fill(fill).inner_margin(Margin::symmetric(12, 6))).show(ui, |ui| {
+            ui.label(text);
+        });
+    }
+
     /// The answer to "Check for updates": a spinner, then what was found.
     fn update_check_dialog(&mut self, ctx: &egui::Context) {
         let Some(state) = self.update_check.clone() else { return };
@@ -776,6 +815,11 @@ impl eframe::App for TaskCenter {
             .frame(egui::Frame::new().fill(header_fill).stroke(Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)))
             .show(ui, |ui| self.header(ui));
         self.update_bar(ui);
+        self.stale_bar(ui);
+        if !self.paused {
+            // a new sample normally redraws the window; this notices when none comes
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if self.check_updates && self.last_update_check.is_none_or(|t| t.elapsed() > Duration::from_secs(12 * 3600)) {
             self.last_update_check = Some(Instant::now());
             update::check(true, self.ctx.tx.clone(), self.ctx.waker());

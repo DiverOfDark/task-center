@@ -23,7 +23,7 @@ it is, or start it once more after moving it so the menu entry follows.
   their derivatives.
 - OpenGL, and Wayland or X11. Task Center uses the libraries your system already has.
 - Optional, for more information:
-  - `nvidia-smi` (comes with the NVIDIA driver) for NVIDIA graphics cards;
+  - the NVIDIA driver (its library `libnvidia-ml`) for NVIDIA graphics cards;
   - the **UDisks2** service (installed on almost every desktop) for drive health, or
     `smartctl` from smartmontools;
   - `docker` or `podman` to name and stop containers.

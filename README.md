@@ -9,7 +9,7 @@ Website and documentation: https://diverofdark.github.io/task-center/ (source in
 
 - **Performance**: live graphs for the processor (overall or each logical
   processor), memory and swap, every disk, every network card, every graphics
-  card (NVIDIA through `nvidia-smi`, AMD/Intel through the kernel), fans and
+  card (NVIDIA through the driver's own library, AMD/Intel through the kernel), fans and
   a laptop battery. Each disk shows its health from SMART (through UDisks,
   no password needed): bad sectors, wear and spare space of SSDs, media
   errors, power-on time. Without UDisks the disk page offers to read it

@@ -22,7 +22,7 @@ The AppImage updates itself. <a href="install.html">Install notes →</a></p>
 <div class="card"><img src="img/disk.jpg" alt="Disk page with the drive health card" loading="lazy"><div><h3>Disks and their health</h3>
 <p>Activity, speed, partitions, temperature, and SMART health: bad sectors, SSD wear and spare space, media errors.</p></div></div>
 <div class="card"><img src="img/gpu.jpg" alt="NVIDIA GPU page" loading="lazy"><div><h3>Every graphics card</h3>
-<p>NVIDIA through <code>nvidia-smi</code>, AMD and Intel through the kernel: load, video engines, memory, clocks, power, temperatures.</p></div></div>
+<p>NVIDIA through the driver's own library, AMD and Intel through the kernel: load, video engines, memory, clocks, power, temperatures.</p></div></div>
 <div class="card"><img src="img/apps.jpg" alt="Apps tab with apps, Flatpaks and AppImages" loading="lazy"><div><h3>Apps, not just processes</h3>
 <p>Desktop apps with their icons, Flatpaks, AppImages, Docker and Podman containers, and the full process tree, with CPU, memory, disk and GPU use.</p></div></div>
 <div class="card"><img src="img/services.jpg" alt="Services tab" loading="lazy"><div><h3>systemd services</h3>

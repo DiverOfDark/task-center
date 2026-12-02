@@ -1,14 +1,18 @@
-//! Reads the computer's state in a background thread, once per tick.
-//! Sources: /proc, /sys, nvidia-smi and systemctl. Everything is plain data.
+//! Reads the computer's state in background threads: the sampler (/proc and /sys)
+//! once per tick, and one reader each for what can be slow: the graphics cards
+//! (NVIDIA's library), the services (systemd over D-Bus), the containers (Docker's
+//! socket, Podman's files) and the free disk space. No program is started to
+//! read any of it. Everything is plain data.
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::util::{read, read_i64, read_u64, which};
+use crate::util::{RunError, read, read_i64, read_u64, run_timeout, which};
 
 // ------------------------------------------------------------------ static
 #[derive(Clone, Debug, Default)]
@@ -81,7 +85,7 @@ fn cpu_info() -> CpuInfo {
     if let Some(max) = read_u64("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq") {
         c.max_mhz = Some(max as f64 / 1000.0);
     }
-    if let Ok(out) = Command::new("lscpu").arg("-J").env("LC_ALL", "C").output() {
+    if let Ok(out) = run_timeout(Command::new("lscpu").arg("-J").env("LC_ALL", "C"), SLOW) {
         if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
             for row in v["lscpu"].as_array().cloned().unwrap_or_default() {
                 let field = row["field"].as_str().unwrap_or("").trim_end_matches(':').to_string();
@@ -173,7 +177,7 @@ fn list_nics() -> Vec<NicInfo> {
 }
 
 fn lspci_name(slot: &str) -> Option<String> {
-    let out = Command::new("lspci").args(["-s", slot]).env("LC_ALL", "C").output().ok()?;
+    let out = run_timeout(Command::new("lspci").args(["-s", slot]).env("LC_ALL", "C"), SLOW).ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let name = s.split_once(": ")?.1.to_string();
     let name = match name.rfind(" (rev ") {
@@ -442,65 +446,445 @@ pub struct Container {
     pub image: String,
 }
 
-// ----------------------------------------------------------------- sampler
+// ----------------------------------------------------------------- readers
+/// The readers. Each runs on its own thread, so a slow one (a hung nvidia-smi,
+/// a disk that doesn't answer) only holds back its own numbers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    Sampler,
+    Gpu,
+    Services,
+    Containers,
+    Space,
+}
+
+impl Source {
+    const ALL: [Source; 5] = [Source::Sampler, Source::Gpu, Source::Services, Source::Containers, Source::Space];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Sampler => "Usage",
+            Source::Gpu => "Graphics card",
+            Source::Services => "Service",
+            Source::Containers => "Container",
+            Source::Space => "Disk space",
+        }
+    }
+}
+
+/// How long an outside command or a question to a daemon may take.
+const SLOW: Duration = Duration::from_secs(5);
+
+/// What the GPU reader found: each card's numbers and, for NVIDIA, each process's share.
+#[derive(Default)]
+struct GpuData {
+    snaps: HashMap<String, GpuSnap>,
+    procs: HashMap<i32, Vec<(f64, f64)>>,
+}
+
 pub struct Shared {
     pub latest: Mutex<Option<Arc<Snapshot>>>,
     pub interval_ms: AtomicU64,
+    /// take a sample now instead of waiting for the next one
     pub poke: AtomicBool,
     pub stop: AtomicBool,
     pub health: Mutex<Arc<crate::health::Report>>,
+    /// how often a reader crashed and was started again
+    pub restarts: AtomicU64,
+    refresh_services: AtomicBool,
+    /// a fingerprint of the containers that have processes (0: none), to look up
+    /// their names when it changes
+    containers_key: AtomicU64,
+    gpu: Mutex<Arc<GpuData>>,
+    services: Mutex<(Arc<Vec<Unit>>, Arc<Vec<Unit>>)>,
+    containers: Mutex<Arc<Vec<Container>>>,
+    /// disk -> its partitions and their free space
+    parts: Mutex<Arc<HashMap<String, Vec<PartSnap>>>>,
+    /// what the sampler is reading right now, to name it when it gets stuck
+    stage: Mutex<&'static str>,
+    epoch: Instant,
+    /// per Source: when it last delivered (ms since `epoch`) and how often it is expected to (0: not running)
+    beats: [AtomicU64; 5],
+    periods: [AtomicU64; 5],
+}
+
+/// Locks even after a reader crashed while holding the lock: the data is plain values, never half-written.
+pub fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    fn new(interval_ms: u64, has_gpu: bool) -> Self {
+        Shared {
+            latest: Mutex::new(None),
+            interval_ms: AtomicU64::new(interval_ms),
+            poke: AtomicBool::new(false),
+            stop: AtomicBool::new(false),
+            health: Mutex::new(Arc::new(crate::health::Report::default())),
+            restarts: AtomicU64::new(0),
+            refresh_services: AtomicBool::new(false),
+            containers_key: AtomicU64::new(0),
+            gpu: Default::default(),
+            services: Default::default(),
+            containers: Default::default(),
+            parts: Default::default(),
+            stage: Mutex::new(""),
+            epoch: Instant::now(),
+            beats: Default::default(),
+            periods: [interval_ms, if has_gpu { interval_ms } else { 0 }, 3000, 5000, 3000].map(AtomicU64::new),
+        }
+    }
+
+    /// After an action: sample again right away, with a fresh list of services.
+    pub fn wake(&self) {
+        self.refresh_services.store(true, Ordering::Relaxed);
+        self.poke.store(true, Ordering::Relaxed);
+    }
+
+    fn beat(&self, src: Source) {
+        self.beats[src as usize].store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// The readers that are overdue, and how old their numbers are.
+    pub fn stale(&self) -> Vec<(Source, Duration)> {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        Source::ALL
+            .iter()
+            .filter_map(|&src| {
+                let period = self.periods[src as usize].load(Ordering::Relaxed);
+                let age = now.saturating_sub(self.beats[src as usize].load(Ordering::Relaxed));
+                (period > 0 && age > period * 4 + 2000).then(|| (src, Duration::from_millis(age)))
+            })
+            .collect()
+    }
+
+    /// What the sampler is reading at the moment ("" between samples).
+    pub fn stage(&self) -> &'static str {
+        *lock(&self.stage)
+    }
+}
+
+/// Sleeps in small steps, so a stop or a wake-up takes effect quickly.
+fn nap(sh: &Shared, dur: Duration, wake: Option<&AtomicBool>) {
+    let t0 = Instant::now();
+    while t0.elapsed() < dur && !sh.stop.load(Ordering::Relaxed) && !wake.is_some_and(|w| w.load(Ordering::Relaxed)) {
+        std::thread::sleep(Duration::from_millis(50).min(dur.saturating_sub(t0.elapsed())));
+    }
+}
+
+/// Ends a reader's round: notes that it delivered, then waits for the next one.
+/// A round that took long is followed by a longer wait, so a reader slowed down
+/// by a busy computer never uses more than half of one processor.
+fn pace(sh: &Shared, src: Source, t0: Instant, period: Duration, ok: bool, wake: Option<&AtomicBool>) {
+    let took = t0.elapsed();
+    let wait = period.max(took * 2);
+    if ok {
+        sh.periods[src as usize].store(wait.as_millis() as u64, Ordering::Relaxed);
+        sh.beat(src);
+    }
+    nap(sh, wait.saturating_sub(took), wake);
+}
+
+/// Runs a reader on its own thread and starts it again (with fresh state) if it crashes.
+fn spawn(name: &'static str, sh: &Arc<Shared>, body: impl Fn(&Shared) + Send + 'static) {
+    let sh = sh.clone();
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            while !sh.stop.load(Ordering::Relaxed) {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&sh))).is_ok() {
+                    return;
+                }
+                // the reason was printed to stderr
+                sh.restarts.fetch_add(1, Ordering::Relaxed);
+                nap(&sh, Duration::from_secs(1), None);
+            }
+        })
+        .expect("reader thread");
 }
 
 pub fn start(info: Arc<StaticInfo>, repaint: impl Fn() + Send + 'static, interval_ms: u64) -> Arc<Shared> {
-    let shared = Arc::new(Shared {
-        latest: Mutex::new(None),
-        interval_ms: AtomicU64::new(interval_ms),
-        poke: AtomicBool::new(false),
-        stop: AtomicBool::new(false),
-        health: Mutex::new(Arc::new(crate::health::Report::default())),
+    let shared = Arc::new(Shared::new(interval_ms, !info.gpus.is_empty()));
+    // SMART changes slowly and UDisks only re-reads it every few minutes: once a minute
+    spawn("disk-health", &shared, |sh| {
+        while !sh.stop.load(Ordering::Relaxed) {
+            let names: Vec<String> = list_disks().into_iter().map(|d| d.name).collect();
+            let h = crate::health::read_all(&names);
+            *lock(&sh.health) = Arc::new(h);
+            nap(sh, Duration::from_secs(60), None);
+        }
     });
-    // SMART changes slowly and UDisks only re-reads it every few minutes: its own thread, once a minute
-    let sh = shared.clone();
-    std::thread::Builder::new()
-        .name("disk-health".into())
-        .spawn(move || {
-            while !sh.stop.load(Ordering::Relaxed) {
-                let names: Vec<String> = list_disks().into_iter().map(|d| d.name).collect();
-                let h = crate::health::read_all(&names);
-                *sh.health.lock().unwrap() = Arc::new(h);
-                for _ in 0..600 {
-                    if sh.stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-            }
-        })
-        .expect("disk health thread");
-    let sh = shared.clone();
-    std::thread::Builder::new()
-        .name("sampler".into())
-        .spawn(move || {
-            let mut s = Sampler::new(info);
+    if !info.gpus.is_empty() {
+        let info = info.clone();
+        spawn("gpu", &shared, move |sh| {
+            let mut reader = GpuReader::new(info.clone());
+            let mut first = true;
             while !sh.stop.load(Ordering::Relaxed) {
                 let t0 = Instant::now();
-                let force_services = sh.poke.swap(false, Ordering::Relaxed);
-                let mut snap = s.sample(force_services);
-                snap.health = sh.health.lock().unwrap().clone();
-                *sh.latest.lock().unwrap() = Some(Arc::new(snap));
-                repaint();
-                let wait = Duration::from_millis(sh.interval_ms.load(Ordering::Relaxed));
-                // sleep in small steps so a poke or a speed change takes effect quickly
-                while t0.elapsed() < wait {
-                    if sh.poke.load(Ordering::Relaxed) || sh.stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
+                *lock(&sh.gpu) = Arc::new(reader.read());
+                if std::mem::take(&mut first) {
+                    sh.poke.store(true, Ordering::Relaxed);
+                }
+                pace(sh, Source::Gpu, t0, Duration::from_millis(sh.interval_ms.load(Ordering::Relaxed)), true, None);
+            }
+        });
+    }
+    spawn("services", &shared, |sh| {
+        let mut first = true;
+        let (mut system_bus, mut user_bus) = (Systemd::new(false), Systemd::new(true));
+        while !sh.stop.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            let forced = sh.refresh_services.swap(false, Ordering::Relaxed);
+            let (system, user) = (system_bus.list_services(), user_bus.list_services());
+            let ok = system.is_some() && user.is_some();
+            {
+                let mut cur = lock(&sh.services);
+                if let Some(u) = system {
+                    cur.0 = Arc::new(u);
+                }
+                if let Some(u) = user {
+                    cur.1 = Arc::new(u);
                 }
             }
-        })
-        .expect("sampler thread");
+            if forced || std::mem::take(&mut first) {
+                // show the new list now, not at the next sample
+                sh.poke.store(true, Ordering::Relaxed);
+            }
+            pace(sh, Source::Services, t0, Duration::from_secs(3), ok, Some(&sh.refresh_services));
+        }
+    });
+    spawn("containers", &shared, |sh| {
+        let mut found: [Vec<Container>; 2] = Default::default();
+        let (mut done, mut at) = (0, Instant::now());
+        while !sh.stop.load(Ordering::Relaxed) {
+            // names are looked up when a container comes or goes, and once a minute in case one was renamed
+            let key = sh.containers_key.load(Ordering::Relaxed);
+            if key == 0 || (key == done && at.elapsed() < Duration::from_secs(60)) {
+                sh.beat(Source::Containers);
+                nap(sh, Duration::from_millis(500), None);
+                continue;
+            }
+            let mut ok = true;
+            for (i, list) in [docker_containers(), podman_containers()].into_iter().enumerate() {
+                match list {
+                    Ok(list) => found[i] = list,
+                    Err(RunError::Timeout) => ok = false, // keep the names known so far
+                    Err(RunError::Spawn) => found[i].clear(),
+                }
+            }
+            *lock(&sh.containers) = Arc::new(found.concat());
+            sh.poke.store(true, Ordering::Relaxed);
+            if ok {
+                (done, at) = (key, Instant::now());
+            } else {
+                nap(sh, Duration::from_secs(5), None);
+            }
+        }
+    });
+    // free space asks the file system, which can take long on a busy or failing disk
+    let first_info = info.clone();
+    spawn("disk-space", &shared, move |sh| {
+        let mut first = true;
+        while !sh.stop.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            let info = lock(&sh.latest).as_ref().map(|s| s.info.clone()).unwrap_or_else(|| first_info.clone());
+            let mounts = mount_table();
+            let parts: HashMap<String, Vec<PartSnap>> =
+                info.disks.iter().map(|d| (d.name.clone(), partitions(&d.name, &mounts))).collect();
+            *lock(&sh.parts) = Arc::new(parts);
+            if std::mem::take(&mut first) {
+                sh.poke.store(true, Ordering::Relaxed);
+            }
+            pace(sh, Source::Space, t0, Duration::from_secs(3), true, None);
+        }
+    });
+    spawn("sampler", &shared, move |sh| {
+        let mut s = Sampler::new(info.clone());
+        while !sh.stop.load(Ordering::Relaxed) {
+            let t0 = Instant::now();
+            sh.poke.store(false, Ordering::Relaxed);
+            let snap = s.sample(sh);
+            *lock(&sh.latest) = Some(Arc::new(snap));
+            repaint();
+            pace(sh, Source::Sampler, t0, Duration::from_millis(sh.interval_ms.load(Ordering::Relaxed)), true, Some(&sh.poke));
+        }
+    });
     shared
+}
+
+/// The NVIDIA cards, through the driver's own library (libnvidia-ml, which comes
+/// with the driver). Asking it is a function call: no program is started.
+struct Nvidia {
+    lib: nvml_wrapper::Nvml,
+    driver: String,
+    /// (index in StaticInfo::gpus, the library's device number)
+    cards: Vec<(usize, u32)>,
+    /// time of the newest per-process usage sample seen on each card
+    seen: Vec<u64>,
+    /// GeForce cards have no memory temperature: asked once, then left alone
+    mem_temp: bool,
+}
+
+impl Nvidia {
+    fn open(info: &StaticInfo) -> Option<Nvidia> {
+        let lib = nvml_wrapper::Nvml::init().ok()?;
+        let mut cards = vec![];
+        for n in 0..lib.device_count().ok()? {
+            // the library writes the slot as 00000000:01:00.0, the kernel as 0000:01:00.0
+            let Some(slot) = lib.device_by_index(n).and_then(|d| d.pci_info()).ok().map(|p| p.bus_id.to_lowercase()) else {
+                continue;
+            };
+            if let Some(i) = info.gpus.iter().position(|g| g.vendor == "NVIDIA" && slot.ends_with(&g.slot.to_lowercase())) {
+                cards.push((i, n));
+            }
+        }
+        let driver = lib.sys_driver_version().unwrap_or_default();
+        Some(Nvidia { seen: vec![0; cards.len()], lib, driver, cards, mem_temp: true })
+    }
+
+    /// Fills in each card's numbers and each process's (usage %, memory) per card.
+    /// Returns whether any program is using a card.
+    fn read(&mut self, info: &StaticInfo, snaps: &mut HashMap<String, GpuSnap>, procs: &mut HashMap<i32, Vec<(f64, f64)>>) -> bool {
+        use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
+        use nvml_wrapper::enums::device::{SampleValue, UsedGpuMemory};
+        let n_gpus = info.gpus.len();
+        let mut busy = false;
+        for (k, &(gi, n)) in self.cards.iter().enumerate() {
+            let Ok(dev) = self.lib.device_by_index(n) else { continue };
+            let num = |x: Result<u32, nvml_wrapper::error::NvmlError>| x.ok().map(|v| v as f64);
+            let mem = dev.memory_info().ok();
+            let mut mem_temp = None;
+            if self.mem_temp {
+                let field = nvml_wrapper::structs::device::FieldId(nvml_wrapper::sys_exports::field_id::NVML_FI_DEV_MEMORY_TEMP);
+                mem_temp = match dev.field_values_for(&[field]).ok().and_then(|v| v.into_iter().next()?.ok()?.value.ok()) {
+                    Some(SampleValue::U32(t)) => Some(t as f64),
+                    Some(SampleValue::U64(t)) => Some(t as f64),
+                    Some(SampleValue::I64(t)) => Some(t as f64),
+                    Some(SampleValue::F64(t)) => Some(t),
+                    None => None,
+                }
+                .filter(|t| *t > 0.0 && *t < 200.0);
+                self.mem_temp = mem_temp.is_some();
+            }
+            snaps.insert(info.gpus[gi].id.clone(), GpuSnap {
+                util: dev.utilization_rates().ok().map(|u| u.gpu as f64),
+                mem_used: mem.as_ref().map(|m| m.used as f64),
+                mem_total: mem.as_ref().map(|m| m.total as f64),
+                temp: num(dev.temperature(TemperatureSensor::Gpu)),
+                mem_temp,
+                hotspot: None,
+                // the library counts in milliwatts
+                power: num(dev.power_usage()).map(|mw| mw / 1000.0),
+                power_limit: num(dev.power_management_limit()).map(|mw| mw / 1000.0),
+                clock: num(dev.clock_info(Clock::Graphics)),
+                mem_clock: num(dev.clock_info(Clock::Memory)),
+                max_clock: num(dev.max_clock_info(Clock::Graphics)),
+                enc: dev.encoder_utilization().ok().map(|u| u.utilization as f64),
+                dec: dev.decoder_utilization().ok().map(|u| u.utilization as f64),
+                fan: num(dev.fan_speed(0)),
+                driver_version: self.driver.clone(),
+                link: match (dev.current_pcie_link_gen(), dev.current_pcie_link_width()) {
+                    (Ok(link_gen), Ok(width)) => format!("PCIe Gen {link_gen} x{width}"),
+                    _ => "–".into(),
+                },
+            });
+            // memory: a program that both computes and draws is in both lists, with the same number
+            let mut memory: HashMap<u32, u64> = HashMap::new();
+            for list in [dev.running_compute_processes(), dev.running_graphics_processes()] {
+                for p in list.unwrap_or_default() {
+                    let used = if let UsedGpuMemory::Used(bytes) = p.used_gpu_memory { bytes } else { 0 };
+                    let m = memory.entry(p.pid).or_insert(0);
+                    *m = (*m).max(used);
+                }
+            }
+            busy |= !memory.is_empty();
+            for (pid, bytes) in memory {
+                procs.entry(pid as i32).or_insert_with(|| vec![(0.0, 0.0); n_gpus])[gi].1 += bytes as f64;
+            }
+            // usage: each process's newest sample of the last two seconds (the driver takes about one a second)
+            let since = self.seen[k].saturating_sub(2_000_000);
+            let mut newest: HashMap<u32, (u64, u32)> = HashMap::new();
+            for s in dev.process_utilization_stats(since).unwrap_or_default() {
+                self.seen[k] = self.seen[k].max(s.timestamp);
+                if newest.get(&s.pid).is_none_or(|x| x.0 <= s.timestamp) {
+                    newest.insert(s.pid, (s.timestamp, s.sm_util));
+                }
+            }
+            for (pid, (_, sm)) in newest {
+                procs.entry(pid as i32).or_insert_with(|| vec![(0.0, 0.0); n_gpus])[gi].0 += (sm as f64).min(100.0);
+            }
+        }
+        busy
+    }
+}
+
+/// Reads the graphics cards: NVIDIA through its library, AMD and Intel from /sys.
+struct GpuReader {
+    info: Arc<StaticInfo>,
+    nvidia: Option<Nvidia>,
+    /// the library is closed until then
+    closed_until: Option<Instant>,
+    nv: HashMap<String, GpuSnap>,
+    nv_procs: HashMap<i32, Vec<(f64, f64)>>,
+}
+
+impl GpuReader {
+    fn new(info: Arc<StaticInfo>) -> Self {
+        GpuReader { info, nvidia: None, closed_until: None, nv: HashMap::new(), nv_procs: HashMap::new() }
+    }
+
+    fn read(&mut self) -> GpuData {
+        let info = self.info.clone();
+        let nv: Vec<&GpuInfo> = info.gpus.iter().filter(|g| g.vendor == "NVIDIA").collect();
+        let pm = |g: &GpuInfo, file: &str| read(&format!("/sys/bus/pci/devices/{}/power/{file}", g.slot));
+        // asking a powered-down card (hybrid laptops) wakes it and keeps it awake
+        let asleep = !nv.is_empty() && nv.iter().all(|g| pm(g, "runtime_status").as_deref() == Some("suspended"));
+        if asleep {
+            self.nvidia = None;
+            self.closed_until = None;
+            self.nv.clear();
+            self.nv_procs.clear();
+        } else if !nv.is_empty() {
+            if self.nvidia.is_none() && self.closed_until.is_none_or(|t| Instant::now() >= t) {
+                self.nvidia = Nvidia::open(&info);
+                // no library (no driver): look again now and then, it costs next to nothing
+                self.closed_until = self.nvidia.is_none().then(|| Instant::now() + Duration::from_secs(30));
+            }
+            if let Some(nvidia) = &mut self.nvidia {
+                self.nv.clear();
+                self.nv_procs.clear();
+                let busy = nvidia.read(&info, &mut self.nv, &mut self.nv_procs);
+                // An open library keeps the card powered. When nothing uses a card that may power
+                // down, let go of it for a few seconds: its last numbers stay on screen meanwhile.
+                if !busy && nv.iter().all(|g| pm(g, "control").as_deref() == Some("auto")) {
+                    self.nvidia = None;
+                    self.closed_until = Some(Instant::now() + Duration::from_secs(5));
+                }
+            }
+        }
+        let mut out = self.nv.clone();
+        for g in info.gpus.iter().filter(|g| g.vendor != "NVIDIA") {
+            let dev = format!("/sys/class/drm/{}/device", g.id);
+            let hw = first_hwmon(&dev);
+            let hwr = |f: &str| hw.as_ref().and_then(|h| read_i64(&format!("{h}/{f}")));
+            let power = hwr("power1_average").or_else(|| hwr("power1_input"));
+            out.insert(g.id.clone(), GpuSnap {
+                util: read_u64(&format!("{dev}/gpu_busy_percent")).map(|x| x as f64),
+                mem_used: read_u64(&format!("{dev}/mem_info_vram_used")).map(|x| x as f64),
+                mem_total: read_u64(&format!("{dev}/mem_info_vram_total")).map(|x| x as f64),
+                temp: hwr("temp1_input").map(|t| t as f64 / 1000.0),
+                power: power.map(|p| p as f64 / 1e6),
+                clock: hwr("freq1_input").map(|c| c as f64 / 1e6),
+                enc: read_u64(&format!("{dev}/vcn_busy_percent")).map(|x| x as f64),
+                mem_temp: hw.as_deref().and_then(|h| hwmon_temp(h, "mem")),
+                hotspot: hw.as_deref().and_then(|h| hwmon_temp(h, "junction")),
+                driver_version: g.driver.clone(),
+                link: "–".into(),
+                ..Default::default()
+            });
+        }
+        GpuData { snaps: out, procs: self.nv_procs.clone() }
+    }
 }
 
 pub fn load_static() -> StaticInfo {
@@ -513,8 +897,6 @@ struct ProcPrev {
 }
 
 struct Sampler {
-    /// whether nvidia-smi knows temperature.memory (None: not asked yet)
-    nv_mem_temp: Option<bool>,
     info: Arc<StaticInfo>,
     seq: u64,
     prev_time: Option<Instant>,
@@ -526,15 +908,12 @@ struct Sampler {
     /// (command line, program, comm it was read under): read again when the process exec()s
     cmd_cache: HashMap<(i32, u64), (Arc<str>, Arc<str>, String)>,
     users: HashMap<u32, String>,
-    services_at: Option<Instant>,
-    containers_at: Option<Instant>,
-    containers: Arc<Vec<Container>>,
-    services: (Arc<Vec<Unit>>, Arc<Vec<Unit>>),
-    gpu_procs: HashMap<i32, Vec<(f64, f64)>>,
+    /// the GPU reader's latest numbers
+    gpu: Arc<GpuData>,
     /// (pid, drm client id) -> busy nanoseconds last tick, for AMD/Intel per-process usage
     prev_drm: HashMap<(i32, String), u64>,
-    /// pid -> (its /dev/dri file handles, sample number when they were last looked up)
-    drm_fds: HashMap<i32, (Vec<String>, u64)>,
+    /// pid -> its /dev/dri file handles
+    drm_fds: HashMap<i32, Vec<String>>,
     clk_tck: f64,
     page_size: f64,
     boot_time: f64,
@@ -550,7 +929,6 @@ impl Sampler {
             .and_then(|s| s.lines().find(|l| l.starts_with("btime")).and_then(|l| l[6..].trim().parse().ok()))
             .unwrap_or(0.0);
         Sampler {
-            nv_mem_temp: None,
             info,
             seq: 0,
             prev_time: None,
@@ -561,11 +939,7 @@ impl Sampler {
             cgroup_cache: HashMap::new(),
             cmd_cache: HashMap::new(),
             users: load_users(),
-            services_at: None,
-            containers_at: None,
-            containers: Arc::new(vec![]),
-            services: Default::default(),
-            gpu_procs: HashMap::new(),
+            gpu: Default::default(),
             prev_drm: HashMap::new(),
             drm_fds: HashMap::new(),
             clk_tck: if clk_tck > 0.0 { clk_tck } else { 100.0 },
@@ -575,13 +949,15 @@ impl Sampler {
         }
     }
 
-    fn sample(&mut self, force_services: bool) -> Snapshot {
+    fn sample(&mut self, sh: &Shared) -> Snapshot {
+        let stage = |what: &'static str| *lock(&sh.stage) = what;
         let now = Instant::now();
         let dt = self.prev_time.map(|p| now.duration_since(p).as_secs_f64());
         self.prev_time = Some(now);
         self.seq += 1;
         // look for plugged-in or removed disks and network cards every third sample
         if self.seq % 3 == 0 {
+            stage("the list of devices");
             let disks = list_disks();
             let nics = list_nics();
             let same_disks = disks.iter().map(|d| &d.name).eq(self.info.disks.iter().map(|d| &d.name));
@@ -594,30 +970,31 @@ impl Sampler {
             }
         }
         let mut snap = Snapshot { seq: self.seq, info: self.info.clone(), ..Default::default() };
+        stage("the processor");
         snap.cpu = self.cpu();
+        stage("the memory");
         snap.mem = mem();
-        snap.disks = self.disks(dt);
+        stage("the disks");
+        let parts = lock(&sh.parts).clone();
+        snap.disks = self.disks(dt, &parts);
+        stage("the network");
         snap.nets = self.nets(dt);
-        snap.gpus = self.gpus();
+        stage("the fans");
         snap.fans = fans();
         snap.battery = battery();
+        // what the other readers found last
+        self.gpu = lock(&sh.gpu).clone();
+        snap.gpus = self.gpu.snaps.clone();
+        stage("the processes");
         let (procs, threads) = self.procs(dt);
+        stage("");
         snap.cpu.procs = procs.len();
         snap.cpu.threads = threads;
         snap.procs = procs;
-        let due = self.services_at.map(|t| t.elapsed() > Duration::from_secs(3)).unwrap_or(true);
-        if due || force_services {
-            self.services_at = Some(Instant::now());
-            self.services = (Arc::new(list_services(false)), Arc::new(list_services(true)));
-        }
-        snap.services_system = self.services.0.clone();
-        snap.services_user = self.services.1.clone();
-        // container names, looked up every 5 samples and only when something runs in one
-        if snap.procs.iter().any(|p| p.container.is_some()) && (self.containers_at.is_none() || self.seq % 5 == 0) {
-            self.containers_at = Some(Instant::now());
-            self.containers = Arc::new(list_containers());
-        }
-        snap.containers = self.containers.clone();
+        (snap.services_system, snap.services_user) = lock(&sh.services).clone();
+        sh.containers_key.store(containers_key(&snap.procs), Ordering::Relaxed);
+        snap.containers = lock(&sh.containers).clone();
+        snap.health = lock(&sh.health).clone();
         snap
     }
 
@@ -658,9 +1035,8 @@ impl Sampler {
         CpuSnap { total, per, freq_mhz, temp, uptime, procs: 0, threads: 0 }
     }
 
-    fn disks(&mut self, dt: Option<f64>) -> HashMap<String, DiskSnap> {
+    fn disks(&mut self, dt: Option<f64>, parts: &HashMap<String, Vec<PartSnap>>) -> HashMap<String, DiskSnap> {
         let text = fs::read_to_string("/proc/diskstats").unwrap_or_default();
-        let mounts = mount_table();
         let mut out = HashMap::new();
         for line in text.lines() {
             let p: Vec<&str> = line.split_whitespace().collect();
@@ -684,7 +1060,7 @@ impl Sampler {
                 }
             }
             self.prev_disk.insert(name.clone(), v);
-            s.parts = partitions(&name, &mounts);
+            s.parts = parts.get(&name).cloned().unwrap_or_default();
             (s.temp, s.temp_max_sensor) = disk_temps(&name);
             out.insert(name, s);
         }
@@ -722,99 +1098,12 @@ impl Sampler {
         out
     }
 
-    fn gpus(&mut self) -> HashMap<String, GpuSnap> {
-        let mut out = HashMap::new();
-        let nv: Vec<&GpuInfo> = self.info.gpus.iter().filter(|g| g.vendor == "NVIDIA").collect();
-        // asking nvidia-smi wakes a powered-down card (hybrid laptops) and keeps it awake
-        let asleep = !nv.is_empty()
-            && nv.iter().all(|g| read(&format!("/sys/bus/pci/devices/{}/power/runtime_status", g.slot)).as_deref() == Some("suspended"));
-        if asleep {
-            self.gpu_procs.clear();
-        }
-        if !nv.is_empty() && !asleep {
-            let mut fields = "index,utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,\
-                              power.limit,clocks.gr,clocks.mem,utilization.encoder,utilization.decoder,\
-                              driver_version,pcie.link.gen.current,pcie.link.width.current,fan.speed,clocks.max.gr"
-                .to_string();
-            // memory temperature: data-centre cards report it, GeForce says N/A, old drivers don't know the field
-            if self.nv_mem_temp != Some(false) {
-                fields.push_str(",temperature.memory");
-            }
-            let query = |fields: &str| {
-                Command::new("nvidia-smi")
-                    .args([&format!("--query-gpu={fields}"), "--format=csv,noheader,nounits"])
-                    .env("LC_ALL", "C")
-                    .output()
-            };
-            let mut res = query(&fields);
-            if self.nv_mem_temp.is_none() {
-                let ok = res.as_ref().is_ok_and(|o| o.status.success());
-                self.nv_mem_temp = Some(ok);
-                if !ok {
-                    fields = fields.trim_end_matches(",temperature.memory").to_string();
-                    res = query(&fields);
-                }
-            }
-            if let Ok(res) = res {
-                let text = String::from_utf8_lossy(&res.stdout).to_string();
-                for (g, line) in nv.iter().zip(text.lines()) {
-                    let r: Vec<&str> = line.split(", ").map(|x| x.trim()).collect();
-                    if r.len() < 16 {
-                        continue;
-                    }
-                    let n = |s: &str| s.parse::<f64>().ok();
-                    out.insert(g.id.clone(), GpuSnap {
-                        util: n(r[1]),
-                        mem_used: n(r[2]).map(|x| x * 1048576.0),
-                        mem_total: n(r[3]).map(|x| x * 1048576.0),
-                        temp: n(r[4]),
-                        mem_temp: r.get(16).and_then(|x| n(x)),
-                        hotspot: None,
-                        power: n(r[5]),
-                        power_limit: n(r[6]),
-                        clock: n(r[7]),
-                        mem_clock: n(r[8]),
-                        enc: n(r[9]),
-                        dec: n(r[10]),
-                        driver_version: r[11].to_string(),
-                        link: format!("PCIe Gen {} x{}", r[12], r[13]),
-                        fan: n(r[14]),
-                        max_clock: n(r[15]),
-                    });
-                }
-            }
-            let nv_index: Vec<usize> =
-                self.info.gpus.iter().enumerate().filter(|(_, g)| g.vendor == "NVIDIA").map(|(i, _)| i).collect();
-            self.gpu_procs = nvidia_procs(&nv_index, self.info.gpus.len());
-        }
-        for g in self.info.gpus.iter().filter(|g| g.vendor != "NVIDIA") {
-            let dev = format!("/sys/class/drm/{}/device", g.id);
-            let hw = first_hwmon(&dev);
-            let hwr = |f: &str| hw.as_ref().and_then(|h| read_i64(&format!("{h}/{f}")));
-            let power = hwr("power1_average").or_else(|| hwr("power1_input"));
-            out.insert(g.id.clone(), GpuSnap {
-                util: read_u64(&format!("{dev}/gpu_busy_percent")).map(|x| x as f64),
-                mem_used: read_u64(&format!("{dev}/mem_info_vram_used")).map(|x| x as f64),
-                mem_total: read_u64(&format!("{dev}/mem_info_vram_total")).map(|x| x as f64),
-                temp: hwr("temp1_input").map(|t| t as f64 / 1000.0),
-                power: power.map(|p| p as f64 / 1e6),
-                clock: hwr("freq1_input").map(|c| c as f64 / 1e6),
-                enc: read_u64(&format!("{dev}/vcn_busy_percent")).map(|x| x as f64),
-                mem_temp: hw.as_deref().and_then(|h| hwmon_temp(h, "mem")),
-                hotspot: hw.as_deref().and_then(|h| hwmon_temp(h, "junction")),
-                driver_version: g.driver.clone(),
-                link: "–".into(),
-                ..Default::default()
-            });
-        }
-        out
-    }
-
     /// AMD and Intel GPUs report each program's use in /proc/<pid>/fdinfo for its
     /// /dev/dri handles (busy time per engine and memory). Only readable for your own programs.
     fn drm_usage(&mut self, pid: i32, dt: Option<f64>, per_gpu: &mut [(f64, f64)]) {
         // finding the handles means reading every open file, so it's redone only every 5 samples
-        let fresh = self.drm_fds.get(&pid).map(|(_, at)| self.seq - at < 5).unwrap_or(false);
+        // (a different fifth of the processes each time, to spread the work)
+        let fresh = self.drm_fds.contains_key(&pid) && (self.seq + pid as u64) % 5 != 0;
         if !fresh {
             let mut list = vec![];
             if let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) {
@@ -824,9 +1113,9 @@ impl Sampler {
                     }
                 }
             }
-            self.drm_fds.insert(pid, (list, self.seq));
+            self.drm_fds.insert(pid, list);
         }
-        let fds = self.drm_fds.get(&pid).map(|x| x.0.clone()).unwrap_or_default();
+        let fds = self.drm_fds.get(&pid).cloned().unwrap_or_default();
         let mut clients: HashMap<String, (usize, Vec<(String, u64)>, f64)> = HashMap::new();
         for fd in fds {
             let Ok(info) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")) else {
@@ -978,7 +1267,7 @@ impl Sampler {
                     }
                 }
             }
-            let mut per_gpu = self.gpu_procs.get(&pid).cloned().unwrap_or_else(|| vec![(0.0, 0.0); self.info.gpus.len()]);
+            let mut per_gpu = self.gpu.procs.get(&pid).cloned().unwrap_or_else(|| vec![(0.0, 0.0); self.info.gpus.len()]);
             if self.info.gpus.iter().any(|g| g.vendor != "NVIDIA") {
                 self.drm_usage(pid, dt, &mut per_gpu);
             }
@@ -1056,23 +1345,121 @@ pub fn start_ticks(pid: i32) -> Option<u64> {
     stat[stat.rfind(')')? + 2..].split_whitespace().nth(19)?.parse().ok()
 }
 
-fn list_containers() -> Vec<Container> {
-    let mut out = vec![];
-    for (engine, tool) in [("Docker", "docker"), ("Podman", "podman")] {
-        if which(tool).is_none() {
-            continue;
+/// A fingerprint of the containers that have processes (0: none).
+fn containers_key(procs: &[Proc]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut ids: Vec<&str> = procs.iter().filter_map(|p| p.container.as_ref().map(|c| &*c.1)).collect();
+    if ids.is_empty() {
+        return 0;
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ids.hash(&mut h);
+    h.finish().max(1)
+}
+
+/// Docker's containers, asked from its daemon over its socket. The `docker` program is
+/// only started when there is no such socket (a remote daemon, a context).
+fn docker_containers() -> Result<Vec<Container>, RunError> {
+    let mut sockets = vec![];
+    if let Some(path) = std::env::var("DOCKER_HOST").ok().as_deref().and_then(|h| h.strip_prefix("unix://")) {
+        sockets.push(path.to_string());
+    }
+    sockets.push("/var/run/docker.sock".into());
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        sockets.push(format!("{dir}/docker.sock"));
+    }
+    for path in sockets {
+        if let Some(reply) = http_get_unix(&path, "/containers/json") {
+            return Ok(parse_docker(&reply));
         }
-        let Ok(o) = Command::new(tool).args(["ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"]).output() else {
-            continue;
-        };
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            let p: Vec<&str> = line.split('\t').collect();
-            if p.len() >= 3 {
-                out.push(Container { engine, id: p[0].to_string(), name: p[1].to_string(), image: p[2].to_string() });
+    }
+    cli_containers("Docker", "docker")
+}
+
+/// The body of the answer to a GET over a Unix socket; None unless the answer is "200 OK".
+fn http_get_unix(socket: &str, path: &str) -> Option<Vec<u8>> {
+    let mut s = std::os::unix::net::UnixStream::connect(socket).ok()?;
+    s.set_read_timeout(Some(SLOW)).ok()?;
+    s.set_write_timeout(Some(SLOW)).ok()?;
+    // HTTP/1.0: the daemon sends the answer in one piece and closes
+    s.write_all(format!("GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").as_bytes()).ok()?;
+    let mut reply = vec![];
+    s.read_to_end(&mut reply).ok()?;
+    let head_end = reply.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let status = reply[..head_end].split(|b| *b == b'\r').next()?;
+    String::from_utf8_lossy(status).split(' ').nth(1).filter(|code| *code == "200")?;
+    Some(reply[head_end + 4..].to_vec())
+}
+
+fn parse_docker(json: &[u8]) -> Vec<Container> {
+    let list: Vec<serde_json::Value> = serde_json::from_slice(json).unwrap_or_default();
+    list.iter()
+        .filter_map(|c| {
+            let names: Vec<&str> = c["Names"].as_array()?.iter().filter_map(|n| n.as_str()).map(|n| n.trim_start_matches('/')).collect();
+            Some(Container {
+                engine: "Docker",
+                id: c["Id"].as_str()?.to_string(),
+                name: names.join(","),
+                image: c["Image"].as_str().unwrap_or("").to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Podman's containers. Podman has no daemon to ask: it keeps the list in a file,
+/// which is read here. The `podman` program is only started when that file isn't
+/// where it usually is (a storage folder set up elsewhere).
+fn podman_containers() -> Result<Vec<Container>, RunError> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let data = std::env::var("XDG_DATA_HOME").ok().filter(|d| !d.is_empty()).unwrap_or(format!("{home}/.local/share"));
+    let storage = format!("{data}/containers/storage");
+    // one folder per storage driver: overlay-containers, btrfs-containers, vfs-containers…
+    let mut found = None;
+    for e in fs::read_dir(&storage).into_iter().flatten().filter_map(|e| e.ok()) {
+        if e.file_name().to_string_lossy().ends_with("-containers") {
+            if let Ok(json) = fs::read(e.path().join("containers.json")) {
+                found.get_or_insert_with(Vec::new).extend(parse_podman(&json));
             }
         }
     }
-    out
+    match found {
+        Some(list) => Ok(list),
+        None => cli_containers("Podman", "podman"),
+    }
+}
+
+fn parse_podman(json: &[u8]) -> Vec<Container> {
+    let list: Vec<serde_json::Value> = serde_json::from_slice(json).unwrap_or_default();
+    list.iter()
+        .filter_map(|c| {
+            // "metadata" is JSON in a string; it has the image's name, "image" only its id
+            let meta: serde_json::Value = c["metadata"].as_str().and_then(|m| serde_json::from_str(m).ok()).unwrap_or_default();
+            Some(Container {
+                engine: "Podman",
+                id: c["id"].as_str()?.to_string(),
+                name: c["names"].as_array()?.iter().filter_map(|n| n.as_str()).collect::<Vec<_>>().join(","),
+                image: meta["image-name"].as_str().filter(|n| !n.is_empty()).or(c["image"].as_str()).unwrap_or("").to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The containers as the engine's own program lists them.
+fn cli_containers(engine: &'static str, tool: &str) -> Result<Vec<Container>, RunError> {
+    if which(tool).is_none() {
+        return Err(RunError::Spawn);
+    }
+    let o = run_timeout(Command::new(tool).args(["ps", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"]), SLOW)?;
+    let mut out = vec![];
+    for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let p: Vec<&str> = line.split('\t').collect();
+        if p.len() >= 3 {
+            out.push(Container { engine, id: p[0].to_string(), name: p[1].to_string(), image: p[2].to_string() });
+        }
+    }
+    Ok(out)
 }
 
 pub fn parse_cgroup(path: &str) -> (Option<String>, Option<String>, bool) {
@@ -1295,48 +1682,51 @@ fn battery() -> Option<BatterySnap> {
     None
 }
 
-fn nvidia_procs(nv_index: &[usize], n_gpus: usize) -> HashMap<i32, Vec<(f64, f64)>> {
-    let mut out = HashMap::new();
-    let Ok(res) = Command::new("nvidia-smi").args(["pmon", "-c", "1", "-s", "um"]).env("LC_ALL", "C").output() else {
-        return out;
-    };
-    // the columns differ between driver versions: find them in the "# gpu pid type sm …" header
-    let (mut sm_col, mut fb_col, mut ncols) = (3, 7, 9);
-    for line in String::from_utf8_lossy(&res.stdout).lines() {
-        if let Some(h) = line.strip_prefix('#') {
-            let cols: Vec<&str> = h.split_whitespace().collect();
-            if cols.first() == Some(&"gpu") {
-                sm_col = cols.iter().position(|c| *c == "sm").unwrap_or(sm_col);
-                fb_col = cols.iter().position(|c| *c == "fb").unwrap_or(fb_col);
-                ncols = sm_col.max(fb_col) + 1;
-            }
-            continue;
-        }
-        let p: Vec<&str> = line.split_whitespace().collect();
-        if p.len() < ncols {
-            continue;
-        }
-        let Ok(pid) = p[1].parse::<i32>() else { continue };
-        let Some(&gi) = p[0].parse::<usize>().ok().and_then(|i| nv_index.get(i)) else { continue };
-        let sm = p[sm_col].parse::<f64>().unwrap_or(0.0);
-        let fb = p[fb_col].parse::<f64>().unwrap_or(0.0) * 1048576.0;
-        let e = out.entry(pid).or_insert_with(|| vec![(0.0, 0.0); n_gpus]);
-        e[gi].0 += sm;
-        e[gi].1 += fb;
-    }
-    out
+/// systemd, asked over D-Bus on a connection that stays open (the system's, or the user's own).
+struct Systemd {
+    user: bool,
+    conn: Option<zbus::blocking::Connection>,
 }
 
-fn list_services(user: bool) -> Vec<Unit> {
-    let mut cmd = Command::new("systemctl");
-    if user {
-        cmd.arg("--user");
+impl Systemd {
+    fn new(user: bool) -> Self {
+        Systemd { user, conn: None }
     }
-    cmd.args(["list-units", "--type=service", "--all", "--output=json", "--no-pager"]);
-    cmd.output()
-        .ok()
-        .and_then(|o| serde_json::from_slice::<Vec<Unit>>(&o.stdout).ok())
-        .unwrap_or_default()
+
+    /// Every service systemd has loaded, like `systemctl list-units --type=service --all`.
+    /// None when systemd didn't answer in time (the last list stays).
+    fn list_services(&mut self) -> Option<Vec<Unit>> {
+        use zbus::blocking::connection::Builder;
+        if self.conn.is_none() {
+            let builder = if self.user { Builder::session() } else { Builder::system() };
+            // no such bus: nothing to list
+            let Ok(conn) = builder.and_then(|b| b.method_timeout(SLOW).build()) else { return Some(vec![]) };
+            self.conn = Some(conn);
+        }
+        // (name, description, load state, active state, sub state, followed unit, path, job id, job type, job path)
+        type Row = (String, String, String, String, String, String, zbus::zvariant::OwnedObjectPath, u32, String, zbus::zvariant::OwnedObjectPath);
+        let reply = self.conn.as_ref()?.call_method(
+            Some("org.freedesktop.systemd1"),
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.systemd1.Manager"),
+            "ListUnitsByPatterns",
+            &(Vec::<&str>::new(), vec!["*.service"]),
+        );
+        match reply.and_then(|r| r.body().deserialize::<Vec<Row>>()) {
+            Ok(rows) => {
+                let mut units: Vec<Unit> =
+                    rows.into_iter().map(|r| Unit { unit: r.0, description: r.1, active: r.3, sub: r.4 }).collect();
+                units.sort_by(|a, b| a.unit.cmp(&b.unit));
+                Some(units)
+            }
+            // systemd said no (or isn't there): nothing to list
+            Err(zbus::Error::MethodError(..)) => Some(vec![]),
+            Err(_) => {
+                self.conn = None; // connect again next time
+                None
+            }
+        }
+    }
 }
 
 fn load_users() -> HashMap<u32, String> {
@@ -1532,4 +1922,98 @@ fn disk_temps(disk: &str) -> (Option<f64>, Option<f64>) {
         .filter(|t| *t > -50.0 && *t < 200.0)
         .fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t))));
     (main.filter(|t| *t > -50.0 && *t < 200.0), others)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crashed_reader_starts_again() {
+        let sh = Arc::new(Shared::new(100, false));
+        let runs = Arc::new(AtomicU64::new(0));
+        let r = runs.clone();
+        spawn("test-reader", &sh, move |sh| {
+            if r.fetch_add(1, Ordering::Relaxed) == 0 {
+                panic!("first run crashes (expected in this test)");
+            }
+            while !sh.stop.load(Ordering::Relaxed) {
+                let t0 = Instant::now();
+                pace(sh, Source::Services, t0, Duration::from_millis(20), true, None);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(runs.load(Ordering::Relaxed), 2);
+        assert_eq!(sh.restarts.load(Ordering::Relaxed), 1);
+        // the sampler never ran here, so it is the one reported as overdue
+        std::thread::sleep(Duration::from_millis(1200));
+        let stale: Vec<Source> = sh.stale().into_iter().map(|x| x.0).collect();
+        assert!(stale.contains(&Source::Sampler) && !stale.contains(&Source::Services) && !stale.contains(&Source::Gpu), "{stale:?}");
+        sh.stop.store(true, Ordering::Relaxed);
+    }
+    #[test]
+    fn container_lists() {
+        let docker = br#"[{"Id":"abc123","Names":["/web","/alias"],"Image":"nginx:latest","State":"running"}]"#;
+        let c = parse_docker(docker);
+        assert_eq!((c[0].id.as_str(), c[0].name.as_str(), c[0].image.as_str()), ("abc123", "web,alias", "nginx:latest"));
+        let podman = br#"[{"id":"d33f","names":["box"],"image":"9eef","metadata":"{\"image-name\":\"fedora-toolbox:latest\",\"name\":\"box\"}"},
+                          {"id":"6a51","names":["bare"],"image":"9eef","metadata":"{}"}]"#;
+        let c = parse_podman(podman);
+        assert_eq!((c[0].id.as_str(), c[0].name.as_str(), c[0].image.as_str()), ("d33f", "box", "fedora-toolbox:latest"));
+        assert_eq!(c[1].image, "9eef");
+        assert!(parse_docker(b"not json").is_empty() && parse_podman(b"").is_empty());
+    }
+
+    #[test]
+    fn container_fingerprint() {
+        let proc_in = |id: &str| Proc { container: Some(("Podman", Arc::from(id))), ..Default::default() };
+        assert_eq!(containers_key(&[Proc::default()]), 0);
+        let one = containers_key(&[proc_in("a"), proc_in("a")]);
+        assert!(one != 0 && one == containers_key(&[proc_in("a")]));
+        assert_ne!(one, containers_key(&[proc_in("a"), proc_in("b")]));
+        assert_eq!(containers_key(&[proc_in("b"), proc_in("a")]), containers_key(&[proc_in("a"), proc_in("b")]));
+    }
+
+    /// Compares the direct readers with the command-line tools on this computer:
+    /// `cargo test -- --ignored --nocapture` (needs systemd; Docker, Podman and NVIDIA when present).
+    #[test]
+    #[ignore]
+    fn same_as_the_command_line_tools() {
+        for user in [false, true] {
+            let mut cmd = Command::new("systemctl");
+            if user {
+                cmd.arg("--user");
+            }
+            cmd.args(["list-units", "--type=service", "--all", "--output=json", "--no-pager"]);
+            let mut cli: Vec<Unit> = serde_json::from_slice(&run_timeout(&mut cmd, SLOW).unwrap().stdout).unwrap();
+            cli.sort_by(|a, b| a.unit.cmp(&b.unit));
+            let bus = Systemd::new(user).list_services().unwrap();
+            let key = |u: &Unit| (u.unit.clone(), u.active.clone(), u.sub.clone(), u.description.clone());
+            println!("services (user: {user}): {} over D-Bus, {} from systemctl", bus.len(), cli.len());
+            assert_eq!(bus.iter().map(key).collect::<Vec<_>>(), cli.iter().map(key).collect::<Vec<_>>());
+        }
+        for (name, direct, cli) in [
+            ("docker", docker_containers(), cli_containers("Docker", "docker")),
+            ("podman", podman_containers(), cli_containers("Podman", "podman")),
+        ] {
+            let Ok(cli) = cli else { continue };
+            let direct = direct.unwrap();
+            println!("{name}: {} read directly, {} running according to `{name} ps`", direct.len(), cli.len());
+            // the direct list may also hold stopped containers; every running one must be in it, same name and image
+            for c in &cli {
+                let d = direct.iter().find(|d| d.id == c.id).unwrap_or_else(|| panic!("{name} container {} is missing", c.name));
+                assert_eq!((&d.name, &d.image), (&c.name, &c.image));
+            }
+        }
+        let info = load_static();
+        if let Some(mut nvidia) = Nvidia::open(&info) {
+            let (mut snaps, mut procs) = (HashMap::new(), HashMap::new());
+            let busy = nvidia.read(&info, &mut snaps, &mut procs);
+            println!("nvidia (busy: {busy}): {snaps:#?}");
+            let mut procs: Vec<_> = procs.into_iter().collect();
+            procs.sort_by_key(|p| p.0);
+            println!("nvidia processes: {procs:?}");
+            assert_eq!(snaps.len(), info.gpus.iter().filter(|g| g.vendor == "NVIDIA").count());
+        }
+    }
 }

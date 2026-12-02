@@ -1,6 +1,9 @@
 //! Number formatting and small file helpers shared by every tab.
 
 use std::fs;
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 pub fn read(path: &str) -> Option<String> {
     fs::read_to_string(path).ok().map(|s| s.trim().to_string())
@@ -102,8 +105,68 @@ pub fn which(program: &str) -> Option<String> {
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunError {
+    /// the program isn't there or couldn't be started
+    Spawn,
+    /// it didn't finish in time and was stopped
+    Timeout,
+}
+
+/// Runs a command and returns what it printed. A command that takes longer than
+/// `timeout` is killed: a hung nvidia-smi or podman must not hold up its reader forever.
+pub fn run_timeout(cmd: &mut Command, timeout: Duration) -> Result<Output, RunError> {
+    let deadline = Instant::now() + timeout;
+    let mut child =
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| RunError::Spawn)?;
+    let Some(mut pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(RunError::Spawn);
+    };
+    // read on a thread: a command that prints more than the pipe holds would never end otherwise
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = vec![];
+        let _ = pipe.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let stdout = rx.recv_timeout(timeout).ok();
+    // the output ended, so the command is done or about to be
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if stdout.is_some() && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+            _ => break None,
+        }
+    };
+    match (stdout, status) {
+        (Some(stdout), Some(status)) => Ok(Output { status, stdout, stderr: vec![] }),
+        _ => {
+            // waiting for the killed command keeps stuck copies from piling up
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(RunError::Timeout)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn run_timeout() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+        let out = super::run_timeout(Command::new("sh").args(["-c", "head -c 300000 /dev/zero"]), Duration::from_secs(5));
+        assert_eq!(out.map(|o| o.stdout.len()), Ok(300000));
+        let t0 = Instant::now();
+        let out = super::run_timeout(Command::new("sleep").arg("30"), Duration::from_millis(200));
+        assert_eq!(out.map(|o| o.stdout.len()), Err(super::RunError::Timeout));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let out = super::run_timeout(&mut Command::new("/does/not/exist"), Duration::from_secs(1));
+        assert_eq!(out.map(|o| o.stdout.len()), Err(super::RunError::Spawn));
+    }
+
     #[test]
     fn unescape() {
         assert_eq!(super::unescape_unit("app-org.foo\\x2dbar"), "app-org.foo-bar");

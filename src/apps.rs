@@ -157,9 +157,11 @@ pub struct Apps {
     n_containers: usize,
     confirm_kill: Option<actions::Target>,
     details: Option<String>,
-    /// row order shown last frame; kept while the pointer is over the list so rows don't move under it
-    order: HashMap<String, usize>,
-    freeze: bool,
+    /// row under the pointer (or with its menu open) last frame and its index then;
+    /// when re-sorting moves it, the list scrolls by as much so it stays under the pointer
+    pin: Option<(String, usize)>,
+    /// the list's scroll offset last frame
+    scroll_y: f32,
 }
 
 /// What the Apps tab remembers between runs.
@@ -225,8 +227,8 @@ impl Apps {
             n_containers: 0,
             confirm_kill: None,
             details: None,
-            order: HashMap::new(),
-            freeze: false,
+            pin: None,
+            scroll_y: 0.0,
         }
     }
 
@@ -480,7 +482,6 @@ impl Apps {
         let mut out = vec![];
         let q = filter.trim().to_lowercase();
         let (sort, desc) = (self.sort, self.descending);
-        let frozen = if self.freeze && !self.order.is_empty() { Some(&self.order) } else { None };
         fn cmp(a: &Node, b: &Node, sort: SortCol) -> std::cmp::Ordering {
             let f = |x: f64, y: f64| x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
             match sort {
@@ -504,20 +505,10 @@ impl Apps {
             q: &str,
             sort: SortCol,
             desc: bool,
-            frozen: Option<&HashMap<String, usize>>,
         ) {
             let mut v: Vec<&Node> = nodes.iter().filter(|n| n.kind == Kind::Group || q.is_empty() || n.matches(q)).collect();
             if depth > 0 {
                 v.sort_by(|a, b| {
-                    // rows already on screen keep their place; new ones go after them
-                    if let Some(order) = frozen {
-                        match (order.get(&a.key), order.get(&b.key)) {
-                            (Some(x), Some(y)) => return x.cmp(y),
-                            (Some(_), None) => return std::cmp::Ordering::Less,
-                            (None, Some(_)) => return std::cmp::Ordering::Greater,
-                            _ => {}
-                        }
-                    }
                     let o = cmp(a, b, sort);
                     let o = if desc { o.reverse() } else { o };
                     o.then_with(|| a.pid.cmp(&b.pid))
@@ -541,11 +532,11 @@ impl Apps {
                 });
                 // while searching, open everything that matches
                 if !n.children.is_empty() && (ex.contains(&n.key) || !q.is_empty()) {
-                    walk(&n.children, depth + 1, out, ex, q, sort, desc, frozen);
+                    walk(&n.children, depth + 1, out, ex, q, sort, desc);
                 }
             }
         }
-        walk(&self.roots, 0, &mut out, &self.expanded, &q, sort, desc, frozen);
+        walk(&self.roots, 0, &mut out, &self.expanded, &q, sort, desc);
         out
     }
 
@@ -632,8 +623,11 @@ impl Apps {
         });
 
         let flat = self.flatten(filter);
-        self.order = flat.iter().enumerate().map(|(i, f)| (f.key.clone(), i)).collect();
-        let mut menu_open = false;
+        // how many rows the pinned row moved since last frame
+        let moved = self.pin.as_ref().and_then(|(k, i)| flat.iter().position(|f| &f.key == k).map(|j| j as f32 - *i as f32));
+        let sort_before = (self.sort, self.descending);
+        let mut menu_row: Option<String> = None;
+        let mut hovered_row: Option<String> = None;
         // arrow keys move the selection, Left/Right close/open a row, Enter shows details
         let mut scroll_to = None;
         if !ui.ctx().egui_wants_keyboard_input() && !flat.is_empty() {
@@ -700,16 +694,21 @@ impl Apps {
         }
         let frame_fill = ui.visuals().extreme_bg_color;
         let border = ui.visuals().widgets.noninteractive.bg_stroke;
-        let frame = egui::Frame::new()
+        egui::Frame::new()
             .fill(frame_fill)
             .stroke(border)
             .corner_radius(12)
             .outer_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 12 })
             .inner_margin(egui::Margin::symmetric(4, 4))
             .show(ui, |ui| {
+                // rows are 30 high plus the spacing between them
+                let pitch = 30.0 + ui.spacing().item_spacing.y;
                 let mut table = TableBuilder::new(ui);
                 if let Some(n) = scroll_to {
                     table = table.scroll_to_row(n, None);
+                } else if let Some(d) = moved.filter(|d| *d != 0.0) {
+                    // the scroll area clamps it to the list's length
+                    table = table.vertical_scroll_offset((self.scroll_y + d * pitch).max(0.0));
                 }
                 table = table
                     .id_salt("apps-table")
@@ -727,7 +726,7 @@ impl Apps {
                 let mut select: Option<String> = None;
                 let mut open: Option<String> = None;
                 let mut action: Option<&'static str> = None;
-                table
+                let scroll = table
                     .header(40.0, |mut row| {
                         for (i, (col, title, extra)) in headers.iter().enumerate() {
                             row.col(|ui| {
@@ -737,7 +736,6 @@ impl Apps {
                                     let text = if extra.is_empty() { format!("{title}{arrow}") } else { format!("{extra}\n{title}{arrow}") };
                                     let r = ui.add(egui::Label::new(RichText::new(text).size(12.5).color(dim(ui))).sense(Sense::click()));
                                     if r.clicked() {
-                                        self.order.clear();
                                         if self.sort == *col {
                                             self.descending = !self.descending;
                                         } else {
@@ -816,6 +814,7 @@ impl Apps {
                             }
                             let resp = row.response();
                             if resp.hovered() {
+                                hovered_row = Some(f.key.clone());
                                 // list rows keep the normal arrow, like a file manager's
                                 resp.ctx.set_cursor_icon(egui::CursorIcon::Default);
                             }
@@ -831,7 +830,7 @@ impl Apps {
                             }
                             if !group {
                                 resp.context_menu(|ui| {
-                                    menu_open = true;
+                                    menu_row = Some(f.key.clone());
                                     select = Some(f.key.clone());
                                     for (label, what) in [("Stop", "stop"), ("Force stop", "kill"), ("Suspend / Continue", "suspend")] {
                                         if ui.button(label).clicked() {
@@ -855,6 +854,7 @@ impl Apps {
                             }
                         });
                     });
+                self.scroll_y = scroll.state.clamped_offset().y;
                 if let Some(k) = toggle {
                     if !self.expanded.remove(&k) {
                         self.expanded.insert(k);
@@ -871,10 +871,9 @@ impl Apps {
                     self.act(a, ctx);
                 }
             });
-        // hold the order while the pointer is over the list (header excluded) or a row menu is open
-        let mut body = frame.response.rect;
-        body.min.y += 44.0;
-        self.freeze = menu_open || ui.rect_contains_pointer(body);
+        // the row with its menu open, else the one under the pointer, stays put next frame
+        self.pin = if (self.sort, self.descending) == sort_before { menu_row.or(hovered_row) } else { None }
+            .and_then(|k| flat.iter().position(|f| f.key == k).map(|i| (k, i)));
     }
 
     pub fn dialogs(&mut self, ectx: &egui::Context, ctx: &Ctx) {

@@ -12,6 +12,44 @@ pub struct AppEntry {
     pub id: String,
     pub name: String,
     pub icon: Option<String>, // a file path
+    /// what kind of program it is ("File Manager"), from GenericName
+    pub generic: Option<String>,
+    /// a sentence about it, from Comment
+    pub comment: Option<String>,
+}
+
+impl AppEntry {
+    /// a few words about the app, for its row
+    pub fn about(&self) -> Option<String> {
+        self.generic.clone().or_else(|| self.comment.clone())
+    }
+}
+
+/// (Name, Icon, GenericName, Comment) of a .desktop file's main entry
+fn parse_desktop(text: &str) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let mut in_entry = false;
+    let (mut name, mut icon, mut generic, mut comment) = (None, None, None, None);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let field = |key: &str| line.strip_prefix(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        if let Some(v) = field("Name=") {
+            name.get_or_insert(v);
+        } else if let Some(v) = field("Icon=") {
+            icon.get_or_insert(v);
+        } else if let Some(v) = field("GenericName=") {
+            generic.get_or_insert(v);
+        } else if let Some(v) = field("Comment=") {
+            comment.get_or_insert(v);
+        }
+    }
+    (name, icon, generic, comment)
 }
 
 pub struct Resolver {
@@ -86,7 +124,7 @@ impl Resolver {
                 // a program path -> its file name; a reverse-DNS id (org.foo.Bar) -> its last part
                 let base = c.rsplit('/').next().unwrap_or(c);
                 let name = if base.matches('.').count() >= 2 { base.rsplit('.').next().unwrap_or(base) } else { base }.to_string();
-                result = Some(AppEntry { id: c.clone(), name, icon: None });
+                result = Some(AppEntry { id: c.clone(), name, icon: None, generic: None, comment: None });
             }
         }
         self.cache.insert(unit.to_string(), result.clone());
@@ -97,27 +135,34 @@ impl Resolver {
         for d in self.data_dirs.clone() {
             let path = format!("{d}/applications/{id}.desktop");
             let Ok(text) = fs::read_to_string(&path) else { continue };
-            let mut in_entry = false;
-            let (mut name, mut icon) = (None, None);
-            for line in text.lines() {
-                let line = line.trim();
-                if line.starts_with('[') {
-                    in_entry = line == "[Desktop Entry]";
-                    continue;
-                }
-                if !in_entry {
-                    continue;
-                }
-                if let Some(v) = line.strip_prefix("Name=") {
-                    name.get_or_insert(v.to_string());
-                } else if let Some(v) = line.strip_prefix("Icon=") {
-                    icon.get_or_insert(v.to_string());
-                }
-            }
+            let (name, icon, generic, comment) = parse_desktop(&text);
             let icon = icon.and_then(|i| self.find_icon(&i));
-            return Some(AppEntry { id: id.into(), name: name.unwrap_or(id.into()), icon });
+            return Some(AppEntry { id: id.into(), name: name.unwrap_or(id.into()), icon, generic, comment });
         }
         None
+    }
+
+    /// The .desktop file an AppImage carries at the top of its mount folder
+    /// (/tmp/.mount_<name><random>), with the icon next to it.
+    pub fn embedded(&mut self, mount: &str) -> Option<AppEntry> {
+        if !mount.starts_with("/tmp/.mount_") {
+            return None;
+        }
+        let key = format!("embedded:{mount}");
+        if let Some(v) = self.cache.get(&key) {
+            return v.clone();
+        }
+        let found = fs::read_dir(mount).ok().and_then(|dir| {
+            let path = dir.filter_map(|e| e.ok()).map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "desktop"))?;
+            let (name, icon, generic, comment) = parse_desktop(&fs::read_to_string(&path).ok()?);
+            let icon = icon.and_then(|i| {
+                ["png", "svg"].iter().map(|ext| format!("{mount}/{i}.{ext}")).find(|p| Path::new(p).is_file())
+            });
+            let id = path.file_stem()?.to_string_lossy().to_string();
+            Some(AppEntry { name: name.unwrap_or(id.clone()), id, icon, generic, comment })
+        });
+        self.cache.insert(key, found.clone());
+        found
     }
 
     pub fn find_icon(&mut self, name: &str) -> Option<String> {

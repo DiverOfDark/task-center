@@ -17,9 +17,10 @@ Website and documentation: https://diverofdark.github.io/task-center/ (source in
   memory modules that have a sensor (DDR5, and DDR4 with a thermal sensor,
   through the kernel's `spd5118`/`jc42` drivers) and graphics memory where
   the driver reports it (AMD dedicated cards, NVIDIA data-centre cards).
-- **Apps**: running apps (grouped by their desktop entries, with their icons),
-  Flatpaks, AppImages, Docker and Podman containers, and all other processes
-  as a tree, with CPU, memory, disk and GPU use. Stop, force stop,
+- **Apps**: running apps (grouped by their desktop entries, with their icons
+  and a few words about each), Flatpaks, AppImages, Docker and Podman
+  containers, system and user systemd services, and all other processes as a
+  tree, with CPU, memory, disk and GPU use. Stop, force stop,
   suspend/continue, send a signal or show details (right-click or the
   buttons). Ctrl+F searches.
 - **Services**: system and user systemd services with their state, process,

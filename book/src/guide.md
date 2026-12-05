@@ -39,10 +39,20 @@ button at the top left.
 Running programs are grouped the way you think of them:
 
 - **Apps**: desktop apps, named and with the icon from their application menu entry;
-- **Flatpak apps** and **AppImages**;
-- **Containers**: Docker and Podman containers (Toolbx and Distrobox too), with their names
-  and images;
+- **Flatpak apps** and **AppImages**; an AppImage without a menu entry is named after the one
+  it carries inside;
+- **Containers**: Docker and Podman containers (Toolbx and Distrobox too), with their names;
+- **User services** and **System services**: what systemd runs, one row per service with its
+  processes below. A service started with `systemd-run` shows the command it runs;
 - **Processes**: everything else, as a tree.
+
+After each name a few dim words tell what it is: an app's kind from its menu entry ("File
+Manager"), a container's engine, image and how long it has been up, a service's description.
+Point at them for more, such as the `systemctl status` command for a service. The search box
+looks in them too.
+
+A program that moves itself out of the app that started it (Chromium and Electron programs put
+themselves into a systemd scope of their own) stays with that app.
 
 Every row shows CPU, memory, disk and graphics card use; with two or more graphics cards each
 gets its own columns. Click a column to sort. Rows stay still while the pointer is over the
@@ -52,7 +62,7 @@ Select a row and use the buttons, or right-click it:
 
 | Action | What it does |
 |---|---|
-| **Stop** | Asks the app to quit (SIGTERM); a container gets `docker stop` / `podman stop`. |
+| **Stop** | Asks the app to quit (SIGTERM); a container gets `docker stop` / `podman stop`, a service is stopped by systemd. |
 | **Force stop** | Ends it at once (SIGKILL), after you confirm; a container gets `kill`. |
 | **Suspend / Continue** | Freezes it and lets it go on (SIGSTOP / SIGCONT); containers are paused. |
 | **Send signal** | SIGINT, SIGHUP, SIGUSR1 or SIGUSR2. |

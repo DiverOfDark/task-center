@@ -14,7 +14,7 @@ use crate::util::{fmt_bytes, fmt_rate};
 use crate::{Ctx, bold, dim, heavy};
 
 /// the top-level sections, open at start
-const GROUPS: [&str; 5] = ["apps", "flatpaks", "appimages", "containers", "procs"];
+const GROUPS: [&str; 7] = ["apps", "flatpaks", "appimages", "containers", "user-services", "services", "procs"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -43,6 +43,12 @@ pub struct Node {
     container: Option<(&'static str, String, String)>,
     /// a container paused by its engine (its cgroup is frozen)
     frozen: bool,
+    /// for a whole systemd service
+    service: Option<Service>,
+    /// a few words about the row, shown dim after its name
+    note: String,
+    /// more about it, when the pointer is on the note
+    tip: Option<String>,
 }
 
 impl Node {
@@ -64,6 +70,9 @@ impl Node {
             children: vec![],
             container: None,
             frozen: false,
+            service: None,
+            note: String::new(),
+            tip: None,
         }
     }
     fn add(&mut self, o: &Node) {
@@ -81,7 +90,10 @@ impl Node {
         }
     }
     fn matches(&self, q: &str) -> bool {
-        self.name.to_lowercase().contains(q) || (self.pid != 0 && self.pid.to_string() == q) || self.children.iter().any(|c| c.matches(q))
+        self.name.to_lowercase().contains(q)
+            || self.note.to_lowercase().contains(q)
+            || self.service.as_ref().is_some_and(|s| s.unit.to_lowercase().contains(q))
+            || (self.pid != 0 && self.pid.to_string() == q) || self.children.iter().any(|c| c.matches(q))
     }
     /// suspended: a stopped process, a paused container, or an app whose processes are all stopped
     fn stopped(&self) -> bool {
@@ -112,6 +124,70 @@ impl Node {
     }
 }
 
+/// A systemd service, a row with its processes.
+#[derive(Clone, Debug, PartialEq)]
+struct Service {
+    unit: String,
+    /// None for a system service; else the user whose own systemd runs it
+    user: Option<String>,
+    /// run by this user's systemd, so `systemctl --user` reaches it
+    mine: bool,
+    description: String,
+}
+
+impl Service {
+    /// shown dim after the name
+    fn note(&self) -> String {
+        let mut parts = vec![];
+        if !self.description.is_empty() && self.description != self.unit {
+            parts.push(self.description.clone());
+        }
+        if let (Some(u), false) = (&self.user, self.mine) {
+            parts.push(format!("of {u}"));
+        }
+        parts.join("  ·  ")
+    }
+    fn tooltip(&self) -> String {
+        let unit = &self.unit;
+        match (&self.user, self.mine) {
+            (None, _) => format!("System service {unit}\nsystemctl status {unit}"),
+            (Some(_), true) => format!("Your user service {unit}\nsystemctl --user status {unit}"),
+            (Some(u), false) => format!("A user service of {u}\nsudo systemctl --user -M {u}@ status {unit}"),
+        }
+    }
+    /// Stop asks systemd, which also stops what the service started
+    fn stoppable(&self) -> bool {
+        self.user.is_none() || self.mine
+    }
+}
+
+/// The app's kind ("File Manager") after its name, its longer comment when pointed at.
+fn set_about(n: &mut Node, e: &crate::desktop::AppEntry) {
+    n.note = e.about().unwrap_or_default();
+    n.tip = e.comment.clone().filter(|c| *c != n.note);
+}
+
+/// How long something has run, in words: "5 min", "3 h", "2 days", "3 weeks".
+fn fmt_age(secs: f64) -> String {
+    let m = (secs.max(0.0) / 60.0) as u64;
+    let plural = |n: u64, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
+    match m {
+        0..60 => format!("{m} min"),
+        60..1440 => format!("{} h", m / 60),
+        1440..20160 => plural(m / 1440, "day"),
+        _ => plural(m / 10080, "week"),
+    }
+}
+
+/// A service's name for the list: D-Bus starts its services as
+/// dbus-:1.3-org.kde.kwalletd6@0.service, shown as "D-Bus: org.kde.kwalletd6".
+fn service_label(unit: &str) -> String {
+    match unit.strip_prefix("dbus-:").and_then(|r| r.split_once('-')) {
+        Some((_, name)) => format!("D-Bus: {}", name.trim_end_matches(".service").split('@').next().unwrap_or(name)),
+        None => unit.to_string(),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum SortCol {
     Name,
@@ -139,6 +215,9 @@ struct Flat {
     gpu_mem: f64,
     per_gpu: Vec<(f64, f64)>,
     has_children: bool,
+    service: Option<Service>,
+    note: String,
+    tip: Option<String>,
 }
 
 pub struct Apps {
@@ -236,14 +315,48 @@ impl Apps {
         let by_pid: HashMap<i32, &Proc> = s.procs.iter().map(|p| (p.pid, p)).collect();
         let user_managers: HashSet<i32> =
             s.procs.iter().filter(|p| p.name == "systemd" && p.pid != 1).map(|p| p.pid).collect();
-        let mut apps: Vec<(String, String, Option<String>, Vec<i32>)> = vec![];
+        let mut apps: Vec<(crate::desktop::AppEntry, Vec<i32>)> = vec![];
         let mut app_of: HashSet<i32> = HashSet::new();
         // processes in containers, keyed by (engine, container id)
         let mut containers: Vec<((&'static str, String), Vec<i32>)> = vec![];
         // AppImage processes that don't belong to a desktop app, keyed by mount folder
         let mut appimages: Vec<(String, Vec<i32>)> = vec![];
+        // Chromium and Electron programs move themselves into a scope of their own once
+        // started (app-<id>-<their pid>.scope). The children they started before that stay
+        // in the cgroup they were started in, and tell which app started them: everything
+        // in such a scope belongs to that app.
+        fn own_scope(p: &Proc) -> Option<&str> {
+            p.app_unit.as_deref().filter(|u| {
+                u.strip_suffix(".scope").and_then(|u| u.rsplit_once('-')).is_some_and(|(_, n)| n == p.pid.to_string())
+            })
+        }
+        let mut moved: HashMap<&str, &Proc> = HashMap::new(); // a scope -> a process in the cgroup its program left
         for p in &s.procs {
-            if let Some((engine, id)) = &p.container {
+            let Some(unit) = own_scope(p) else { continue };
+            let left = s.procs.iter().find(|c| {
+                c.ppid == p.pid
+                    && c.app_unit != p.app_unit
+                    && own_scope(c).is_none()
+                    && (c.app_unit.is_some() || c.appimage.is_some() || c.container.is_some())
+            });
+            if let Some(c) = left {
+                moved.insert(unit, c);
+            }
+        }
+        // the process whose cgroup tells p's app
+        fn placed<'a>(p: &'a Proc, moved: &HashMap<&str, &'a Proc>) -> &'a Proc {
+            let mut q = p;
+            for _ in 0..8 {
+                match q.app_unit.as_deref().and_then(|u| moved.get(u)) {
+                    Some(c) if c.pid != p.pid => q = c,
+                    _ => break,
+                }
+            }
+            q
+        }
+        for p in &s.procs {
+            let q = placed(p, &moved);
+            if let Some((engine, id)) = &q.container {
                 app_of.insert(p.pid);
                 let key = (*engine, id.to_string());
                 match containers.iter_mut().find(|c| c.0 == key) {
@@ -252,15 +365,15 @@ impl Apps {
                 }
                 continue;
             }
-            if let Some(entry) = p.app_unit.as_ref().and_then(|u| self.resolver.resolve(u)) {
+            if let Some(entry) = q.app_unit.as_ref().and_then(|u| self.resolver.resolve(u)) {
                 app_of.insert(p.pid);
-                match apps.iter_mut().find(|a| a.0 == entry.id) {
-                    Some(a) => a.3.push(p.pid),
-                    None => apps.push((entry.id.clone(), entry.name.clone(), entry.icon.clone(), vec![p.pid])),
+                match apps.iter_mut().find(|a| a.0.id == entry.id) {
+                    Some(a) => a.1.push(p.pid),
+                    None => apps.push((entry, vec![p.pid])),
                 }
                 continue;
             }
-            if let Some(m) = &p.appimage {
+            if let Some(m) = &q.appimage {
                 app_of.insert(p.pid);
                 match appimages.iter_mut().find(|a| a.0 == **m) {
                     Some(a) => a.1.push(p.pid),
@@ -294,10 +407,10 @@ impl Apps {
         // What an app started belongs to it, also when it sits in a cgroup of its own
         // (an app that puts its helpers into their own scopes or slices): a process
         // that is in no app by itself goes to the nearest ancestor that is in one.
-        let apps_own: Vec<usize> = apps.iter().map(|a| a.3.len()).collect();
+        let apps_own: Vec<usize> = apps.iter().map(|a| a.1.len()).collect();
         let mut owner: HashMap<i32, (bool, usize)> = HashMap::new(); // pid -> (is an AppImage, index)
         for (i, a) in apps.iter().enumerate() {
-            owner.extend(a.3.iter().map(|p| (*p, (false, i))));
+            owner.extend(a.1.iter().map(|p| (*p, (false, i))));
         }
         for (i, a) in appimages.iter().enumerate() {
             owner.extend(a.1.iter().map(|p| (*p, (true, i))));
@@ -324,7 +437,7 @@ impl Apps {
                 for pid in chain {
                     app_of.insert(pid);
                     owner.insert(pid, (appimage, i));
-                    if appimage { appimages[i].1.push(pid) } else { apps[i].3.push(pid) }
+                    if appimage { appimages[i].1.push(pid) } else { apps[i].1.push(pid) }
                 }
             }
         }
@@ -374,9 +487,10 @@ impl Apps {
         let mut group_flatpak = Node::new(Kind::Group, "flatpaks".into(), "Flatpak apps".into());
         let mut group_appimage = Node::new(Kind::Group, "appimages".into(), "AppImages".into());
         let mut group_containers = Node::new(Kind::Group, "containers".into(), "Containers".into());
-        for ((id, name, icon, pids), own) in apps.iter().zip(apps_own) {
-            let mut a = Node::new(Kind::App, format!("a-{id}"), name.clone());
-            a.icon = icon.clone();
+        for ((entry, pids), own) in apps.iter().zip(apps_own) {
+            let mut a = Node::new(Kind::App, format!("a-{}", entry.id), entry.name.clone());
+            a.icon = entry.icon.clone();
+            set_about(&mut a, entry);
             a.pids = pids.clone();
             a.pid = *pids.iter().min().unwrap_or(&0);
             a.children = build(pids, &HashSet::new(), &by_pid, &proc_node);
@@ -405,7 +519,13 @@ impl Apps {
             });
             let root = pids.iter().min_by_key(|p| by_pid[*p].started as u64).copied().unwrap_or(0);
             let name = file.unwrap_or_else(|| by_pid.get(&root).map(|p| p.name.clone()).unwrap_or(mount.clone()));
-            let mut a = Node::new(Kind::App, format!("ai-{mount}"), name);
+            // the AppImage's own .desktop file names it better
+            let inside = self.resolver.embedded(mount);
+            let mut a = Node::new(Kind::App, format!("ai-{mount}"), inside.as_ref().map(|e| e.name.clone()).unwrap_or(name));
+            if let Some(e) = &inside {
+                a.icon = e.icon.clone();
+                set_about(&mut a, e);
+            }
             a.pids = pids.clone();
             a.pid = root;
             a.children = build(pids, &HashSet::new(), &by_pid, &proc_node);
@@ -417,11 +537,17 @@ impl Apps {
         for ((engine, id), pids) in &containers {
             let known = s.containers.iter().find(|c| c.engine == *engine && (c.id.starts_with(id.as_str()) || id.starts_with(&c.id)));
             let short = &id[..id.len().min(12)];
-            let name = match known {
-                Some(c) => format!("{}  ({engine} · {})", c.name, c.image),
-                None => format!("{short}  ({engine})"),
-            };
+            let name = known.map(|c| c.name.clone()).unwrap_or_else(|| short.to_string());
             let mut a = Node::new(Kind::App, format!("c-{id}"), name);
+            let image = known.map(|c| c.image.as_str()).filter(|i| !i.is_empty());
+            let since = pids.iter().map(|p| by_pid[p].started).fold(f64::INFINITY, f64::min);
+            let mut note: Vec<String> = vec![engine.to_string()];
+            note.extend(image.map(|i| i.to_string()));
+            if since.is_finite() {
+                note.push(format!("up {}", fmt_age(now_epoch() - since)));
+            }
+            a.note = note.join("  ·  ");
+            a.tip = Some(format!("{engine} container {}{}", known.map(|c| c.id.as_str()).unwrap_or(id), image.map(|i| format!("\nfrom the image {i}")).unwrap_or_default()));
             a.icon = None;
             let full_id = known.map(|c| c.id.clone()).unwrap_or_else(|| id.clone());
             a.container = Some((*engine, full_id, known.map(|c| c.name.clone()).unwrap_or_else(|| short.to_string())));
@@ -434,6 +560,44 @@ impl Apps {
             }
             group_containers.children.push(a);
         }
+        // the rest of what systemd's services run: grouped by service, system services and
+        // each user's own (keyed by the user's systemd, user@<uid>.service)
+        let mut services: Vec<((String, String), Vec<i32>)> = vec![];
+        for p in &s.procs {
+            if app_of.contains(&p.pid) {
+                continue;
+            }
+            let Some(unit) = &p.service else { continue };
+            let manager = p.cgroup.split('/').find(|x| x.starts_with("user@") && x.ends_with(".service")).unwrap_or("");
+            app_of.insert(p.pid);
+            let key = (manager.to_string(), unit.to_string());
+            match services.iter_mut().find(|x| x.0 == key) {
+                Some(x) => x.1.push(p.pid),
+                None => services.push((key, vec![p.pid])),
+            }
+        }
+        let my_uid = unsafe { libc::getuid() };
+        let mut group_services = Node::new(Kind::Group, "services".into(), "System services".into());
+        let mut group_user_services = Node::new(Kind::Group, "user-services".into(), "User services".into());
+        for ((manager, unit), pids) in &services {
+            let uid = manager.strip_prefix("user@").and_then(|m| m.strip_suffix(".service")).and_then(|u| u.parse::<u32>().ok());
+            let mine = uid == Some(my_uid);
+            // the service lists are of the system's and this user's systemd
+            let list = if uid.is_none() { Some(&s.services_system) } else if mine { Some(&s.services_user) } else { None };
+            let description = list.and_then(|l| l.iter().find(|u| u.unit == *unit)).map(|u| u.description.clone()).unwrap_or_default();
+            let mut a = Node::new(Kind::App, format!("s-{manager}-{unit}"), service_label(unit));
+            let svc = Service { unit: unit.clone(), user: uid.map(|_| by_pid[&pids[0]].user.clone()), mine, description };
+            a.note = svc.note();
+            a.tip = Some(svc.tooltip());
+            a.service = Some(svc);
+            a.pids = pids.clone();
+            a.pid = pids.iter().min_by_key(|p| by_pid[*p].start_ticks).copied().unwrap_or(0);
+            a.children = build(pids, &HashSet::new(), &by_pid, &proc_node);
+            for c in a.children.clone() {
+                a.add(&c);
+            }
+            if uid.is_some() { group_user_services.children.push(a) } else { group_services.children.push(a) }
+        }
         let other: Vec<i32> = s.procs.iter().map(|p| p.pid).filter(|p| !app_of.contains(p)).collect();
         let mut skip = user_managers;
         skip.insert(1);
@@ -443,7 +607,7 @@ impl Apps {
         self.n_containers = group_containers.children.len();
         self.n_procs = s.procs.len();
         let mut roots = vec![group_apps];
-        for g in [group_flatpak, group_appimage, group_containers] {
+        for g in [group_flatpak, group_appimage, group_containers, group_user_services, group_services] {
             if !g.children.is_empty() {
                 roots.push(g);
             }
@@ -529,6 +693,9 @@ impl Apps {
                     gpu_mem: n.gpu_mem,
                     per_gpu: n.per_gpu.clone(),
                     has_children: !n.children.is_empty(),
+                    service: n.service.clone(),
+                    note: n.note.clone(),
+                    tip: n.tip.clone(),
                 });
                 // while searching, open everything that matches
                 if !n.children.is_empty() && (ex.contains(&n.key) || !q.is_empty()) {
@@ -545,6 +712,12 @@ impl Apps {
         let Some(key) = self.selected.clone() else { return };
         let Some(n) = self.find(&key).cloned() else { return };
         if n.kind == Kind::Group {
+            return;
+        }
+        if let (Some(svc), "stop") = (&n.service, what)
+            && svc.stoppable()
+        {
+            actions::control_service(svc.unit.clone(), svc.user.is_some(), "StopUnit", &ctx.pending, ctx.tx.clone(), ctx.waker());
             return;
         }
         let sig = match what {
@@ -789,7 +962,9 @@ impl Apps {
                                     _ => {
                                         match &f.icon {
                                             // an action on this row is running
-                                            _ if ctx.pending.is_busy(&f.key) => {
+                                            _ if ctx.pending.is_busy(&f.key)
+                                                || f.service.as_ref().is_some_and(|s| ctx.pending.is_busy(&format!("svc:{}", s.unit))) =>
+                                            {
                                                 ui.add(egui::Spinner::new().size(18.0));
                                             }
                                             Some(path) => {
@@ -808,6 +983,13 @@ impl Apps {
                                             }
                                         }
                                         ui.add(egui::Label::new(&f.name).truncate());
+                                        if !f.note.is_empty() {
+                                            let c = dim(ui);
+                                            let r = ui.add(egui::Label::new(RichText::new(&f.note).size(12.5).color(c)).truncate());
+                                            if let Some(tip) = &f.tip {
+                                                r.on_hover_text(tip);
+                                            }
+                                        }
                                     }
                                 }
                             });
@@ -957,6 +1139,18 @@ impl Apps {
                         (format!("GPU {i} ({name})"), format!("{u:.0}%  ·  {}", fmt_bytes(*m)))
                     })
                     .collect();
+                if n.service.is_none() && n.proc.is_none() && !n.note.is_empty() {
+                    rows.push(("About", n.tip.clone().unwrap_or_else(|| n.note.clone())));
+                }
+                if let Some(svc) = &n.service {
+                    rows.push(("Service", svc.unit.clone()));
+                    if !svc.description.is_empty() && svc.description != svc.unit {
+                        rows.push(("Description", svc.description.clone()));
+                    }
+                    if let Some(u) = &svc.user {
+                        rows.push(("Run by", format!("the systemd of {u}")));
+                    }
+                }
                 if let Some(p) = &n.proc {
                     rows.push(("Process ID", p.pid.to_string()));
                     rows.push(("Parent process ID", p.ppid.to_string()));
@@ -966,6 +1160,16 @@ impl Apps {
                     rows.push(("Running for", crate::util::fmt_duration(now_epoch() - p.started)));
                     rows.push(("Program", p.exe.to_string()));
                     rows.push(("Command line", p.cmd.to_string()));
+                    if let Some(unit) = &p.service {
+                        let by = if p.container.is_some() {
+                            " (inside the container)"
+                        } else if p.user_scope {
+                            " (user service)"
+                        } else {
+                            ""
+                        };
+                        rows.push(("Service", format!("{unit}{by}")));
+                    }
                     rows.push(("Control group", p.cgroup.to_string()));
                 } else {
                     rows.push(("Processes", n.pids.len().to_string()));
@@ -1084,6 +1288,76 @@ mod tests {
         assert_eq!(path(301), "Processes");
         let app = apps.roots.iter().flat_map(|g| &g.children).find(|n| n.name == "editor").unwrap();
         assert_eq!(app.pids, vec![100, 101, 102]);
+    }
+
+    #[test]
+    fn a_program_that_moved_itself_out_stays_with_the_app_that_started_it() {
+        // like Electron: the AppImage's program moves into a scope named after itself;
+        // its zygote, started before that, is still in the AppImage's cgroup
+        let mut main = proc(500, 10, "t3code");
+        main.app_unit = Some(Arc::from("app-zz.no.such.App-500.scope"));
+        let mut zygote = proc(501, 500, "zygote");
+        zygote.appimage = Some(Arc::from("/tmp/.mount_t3"));
+        // a helper that the program started after moving: in the program's scope
+        let mut helper = proc(502, 500, "node");
+        helper.app_unit = main.app_unit.clone();
+        // a program another program opened (a file manager opening an editor): its
+        // scope is its own, and its children are in it, so it stays where it is
+        let mut opened = proc(600, 10, "editor");
+        opened.app_unit = Some(Arc::from("app-zz.no.such.Editor-600.scope"));
+        let mut opened_kid = proc(601, 600, "worker");
+        opened_kid.app_unit = opened.app_unit.clone();
+        let procs = vec![proc(1, 0, "systemd"), proc(10, 1, "systemd"), main, zygote, helper, opened, opened_kid];
+        let mut apps = Apps::new(vec![]);
+        apps.ingest(&Snapshot { procs, ..Default::default() });
+        let path = |pid| path_to(&apps.roots, pid).unwrap().join(" > ");
+        assert_eq!(path(500), "AppImages > t3code");
+        assert_eq!(path(501), "AppImages > t3code > t3code");
+        assert_eq!(path(502), "AppImages > t3code > t3code");
+        assert!(!path(600).starts_with("AppImages"), "{}", path(600));
+        assert_eq!(path(601), format!("{} > editor", path(600)));
+    }
+
+    #[test]
+    fn services_are_grouped() {
+        let mut daemon = proc(20, 1, "dockerd");
+        daemon.service = Some(Arc::from("docker.service"));
+        daemon.cgroup = Arc::from("/system.slice/docker.service");
+        let mut kid = proc(21, 20, "docker-proxy");
+        kid.service = daemon.service.clone();
+        kid.cgroup = daemon.cgroup.clone();
+        let me = unsafe { libc::getuid() };
+        let mut audio = proc(30, 10, "pipewire");
+        audio.service = Some(Arc::from("pipewire.service"));
+        audio.cgroup = Arc::from(format!("/user.slice/user-{me}.slice/user@{me}.service/session.slice/pipewire.service").as_str());
+        let mut other = proc(31, 11, "pipewire");
+        other.service = audio.service.clone();
+        other.user = "someone".into();
+        other.cgroup = Arc::from("/user.slice/user-99999.slice/user@99999.service/session.slice/pipewire.service");
+        let mut inside = proc(40, 1, "journald");
+        inside.service = Some(Arc::from("systemd-journald.service"));
+        inside.container = Some(("Podman", Arc::from("abc")));
+        let procs = vec![proc(1, 0, "systemd"), proc(10, 1, "systemd"), proc(11, 1, "systemd"), daemon, kid, audio, other, inside];
+        let mut apps = Apps::new(vec![]);
+        apps.ingest(&Snapshot { procs, ..Default::default() });
+        let path = |pid| path_to(&apps.roots, pid).unwrap().join(" > ");
+        assert_eq!(path(20), "System services > docker.service");
+        assert_eq!(path(21), "System services > docker.service > dockerd");
+        assert_eq!(path(30), "User services > pipewire.service");
+        assert_eq!(path(31), "User services > pipewire.service");
+        assert_eq!(path(40), "Containers > abc");
+        assert_eq!(path(10), "Processes");
+        let users = &apps.roots.iter().find(|g| g.key == "user-services").unwrap().children;
+        assert_eq!(users.len(), 2, "one row per user's systemd");
+        let theirs = users.iter().find_map(|n| n.service.as_ref().filter(|s| !s.mine)).unwrap();
+        assert_eq!(theirs.note(), "of someone");
+        assert!(!theirs.stoppable());
+        assert_eq!(service_label("dbus-:1.3-org.kde.kwalletd6@0.service"), "D-Bus: org.kde.kwalletd6");
+        assert_eq!(service_label("pipewire.service"), "pipewire.service");
+        assert_eq!(fmt_age(30.0), "0 min");
+        assert_eq!(fmt_age(3.0 * 3600.0), "3 h");
+        assert_eq!(fmt_age(86400.0), "1 day");
+        assert_eq!(fmt_age(23.0 * 86400.0), "3 weeks");
     }
 
     /// Where this test's own process is shown: `cargo test -- --ignored --nocapture where_am_i`.

@@ -618,6 +618,25 @@ impl Apps {
                     if icons::button(ui, Icon::Collapse, "Collapse all", true).clicked() {
                         self.expanded.retain(|k| GROUPS.contains(&k.as_str()));
                     }
+                    // other users' disk use, program and graphics use can only be read by root
+                    let on = crate::root::active();
+                    let busy = ctx.pending.is_busy("root");
+                    let b = ui
+                        .add_enabled(!busy, egui::Button::new("Read as administrator").selected(on).min_size(egui::vec2(0.0, 34.0)))
+                        .on_hover_text(if on {
+                            "Other users' processes show their disk use, program and graphics use, read as root. Click to stop."
+                        } else {
+                            "Only root may read the disk use, program and graphics use of other users' processes. \
+                             Runs a small script as root that reads them; asks for your password."
+                        });
+                    if b.clicked() {
+                        if on {
+                            crate::root::stop();
+                            ctx.toast("Stopped reading as administrator");
+                        } else {
+                            actions::read_as_root(&ctx.pending, ctx.tx.clone(), ctx.waker());
+                        }
+                    }
                 });
             });
         });

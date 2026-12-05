@@ -917,6 +917,8 @@ struct Sampler {
     prev_drm: HashMap<(i32, String), u64>,
     /// pid -> its /dev/dri file handles
     drm_fds: HashMap<i32, Vec<String>>,
+    /// our own user: other users' graphics handles come from root, when it's turned on
+    my_uid: u32,
     clk_tck: f64,
     page_size: f64,
     boot_time: f64,
@@ -945,6 +947,7 @@ impl Sampler {
             gpu: Default::default(),
             prev_drm: HashMap::new(),
             drm_fds: HashMap::new(),
+            my_uid: unsafe { libc::getuid() },
             clk_tck: if clk_tck > 0.0 { clk_tck } else { 100.0 },
             page_size: if page_size > 0.0 { page_size } else { 4096.0 },
             boot_time,
@@ -1103,27 +1106,31 @@ impl Sampler {
 
     /// AMD and Intel GPUs report each program's use in /proc/<pid>/fdinfo for its
     /// /dev/dri handles (busy time per engine and memory). Only readable for your own programs.
-    fn drm_usage(&mut self, pid: i32, dt: Option<f64>, per_gpu: &mut [(f64, f64)]) {
-        // finding the handles means reading every open file, so it's redone only every 5 samples
-        // (a different fifth of the processes each time, to spread the work)
-        let fresh = self.drm_fds.contains_key(&pid) && (self.seq + pid as u64) % 5 != 0;
-        if !fresh {
-            let mut list = vec![];
-            if let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) {
-                for fd in fds.filter_map(|e| e.ok()) {
-                    if fs::read_link(fd.path()).map(|t| t.to_string_lossy().starts_with("/dev/dri/")).unwrap_or(false) {
-                        list.push(fd.file_name().to_string_lossy().to_string());
+    /// `from_root`: the fdinfo texts root read (another user's process), else they're read here.
+    fn drm_usage(&mut self, pid: i32, dt: Option<f64>, per_gpu: &mut [(f64, f64)], from_root: Option<&Vec<(String, String)>>) {
+        let infos: Vec<String> = match from_root {
+            Some(list) => list.iter().map(|x| x.1.clone()).collect(),
+            None => {
+                // finding the handles means reading every open file, so it's redone only every 5 samples
+                // (a different fifth of the processes each time, to spread the work)
+                let fresh = self.drm_fds.contains_key(&pid) && (self.seq + pid as u64) % 5 != 0;
+                if !fresh {
+                    let mut list = vec![];
+                    if let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) {
+                        for fd in fds.filter_map(|e| e.ok()) {
+                            if fs::read_link(fd.path()).map(|t| t.to_string_lossy().starts_with("/dev/dri/")).unwrap_or(false) {
+                                list.push(fd.file_name().to_string_lossy().to_string());
+                            }
+                        }
                     }
+                    self.drm_fds.insert(pid, list);
                 }
+                let fds = self.drm_fds.get(&pid).cloned().unwrap_or_default();
+                fds.iter().filter_map(|fd| fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()).collect()
             }
-            self.drm_fds.insert(pid, list);
-        }
-        let fds = self.drm_fds.get(&pid).cloned().unwrap_or_default();
+        };
         let mut clients: HashMap<String, (usize, Vec<(String, u64)>, f64)> = HashMap::new();
-        for fd in fds {
-            let Ok(info) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")) else {
-                continue;
-            };
+        for info in infos {
             let (mut pdev, mut client, mut busy, mut mem) = (String::new(), String::new(), vec![], 0.0f64);
             for line in info.lines() {
                 let Some((k, v)) = line.split_once(':') else { continue };
@@ -1174,6 +1181,9 @@ impl Sampler {
         let mut out = Vec::with_capacity(512);
         let mut threads = 0usize;
         let mut seen = std::collections::HashSet::new();
+        let amd_intel = self.info.gpus.iter().any(|g| g.vendor != "NVIDIA");
+        // what only root may read about other users' processes, when the user turned it on
+        let root = crate::root::read(amd_intel);
         let Ok(dir) = fs::read_dir("/proc") else { return (out, 0) };
         for e in dir.filter_map(|e| e.ok()) {
             let fname = e.file_name();
@@ -1212,6 +1222,7 @@ impl Sampler {
                 }
                 total
             });
+            let io = io.or_else(|| root.as_ref()?.io.get(&pid).copied());
             let (mut cpu, mut disk) = (0.0, 0.0);
             if let (Some(prev), Some(dt)) = (self.prev_proc.get(&key), dt) {
                 cpu = ticks.saturating_sub(prev.ticks) as f64 / self.clk_tck / dt * 100.0 / ncpu;
@@ -1239,6 +1250,14 @@ impl Sampler {
             let (cmd, exe, _) = self
                 .cmd_cache
                 .entry(key)
+                .and_modify(|c| {
+                    // root was turned on after the process was first seen
+                    if c.1.is_empty()
+                        && let Some(e) = root.as_ref().and_then(|r| r.exe.get(&pid))
+                    {
+                        c.1 = Arc::from(e.as_str());
+                    }
+                })
                 .or_insert_with(|| {
                     let raw = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
                     let cmd = raw
@@ -1249,6 +1268,8 @@ impl Sampler {
                         .join(" ");
                     let exe = fs::read_link(format!("/proc/{pid}/exe"))
                         .map(|p| p.to_string_lossy().to_string())
+                        .ok()
+                        .or_else(|| root.as_ref()?.exe.get(&pid).cloned())
                         .unwrap_or_default();
                     (Arc::from(cmd.as_str()), Arc::from(exe.as_str()), comm.clone())
                 })
@@ -1271,8 +1292,9 @@ impl Sampler {
                 }
             }
             let mut per_gpu = self.gpu.procs.get(&pid).cloned().unwrap_or_else(|| vec![(0.0, 0.0); self.info.gpus.len()]);
-            if self.info.gpus.iter().any(|g| g.vendor != "NVIDIA") {
-                self.drm_usage(pid, dt, &mut per_gpu);
+            if amd_intel {
+                let from_root = root.as_ref().and_then(|r| r.drm.get(&pid)).filter(|_| uid != self.my_uid);
+                self.drm_usage(pid, dt, &mut per_gpu, from_root);
             }
             let gpu = per_gpu.iter().map(|x| x.0).sum::<f64>();
             let gpu_mem = per_gpu.iter().map(|x| x.1).sum::<f64>();

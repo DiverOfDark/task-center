@@ -66,7 +66,13 @@ update information for AppImageUpdate and Gear Lever.
   command it will run. Without sudo rights it uses `pkexec`, which shows the
   desktop's own password dialog.
 
-Task Center itself never runs as root; only `kill`, `docker` or `podman` do.
+Other users' processes are always listed, but their disk use, program and
+graphics use are readable only by root. **Read as administrator** on the Apps
+page runs a small script as root (same password flow) that reads just those
+from `/proc` while it's on.
+
+Task Center itself never runs as root; only `kill`, `docker`, `podman` or that
+script do.
 
 ## Build
 

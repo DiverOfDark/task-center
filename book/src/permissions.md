@@ -17,9 +17,23 @@ under the sub-user IDs of rootless Podman. For those Task Center takes these ste
      minutes, as it does in a terminal.
    - Without sudo rights it uses `pkexec`, which shows your desktop's own password dialog.
 
-Task Center itself never runs as root: only `kill`, `docker`, `podman` or `smartctl` do. An
+Task Center itself never runs as root: only `kill`, `docker`, `podman`, `smartctl` or the
+reader below do. An
 AppImage couldn't even be started by root, since its files are mounted for your user only.
 
 Before a signal is sent, Task Center checks that each process is still the one you selected
 (by its start time), so a process ID the system has handed to a new program in the meantime
 is left alone.
+
+# Seeing other users' processes in full
+
+Every process is listed, whoever runs it. But for another user's process (root's daemons,
+`gdm`, a container) Linux shows only its owner the disk use, the program file and the graphics
+use: those columns stay empty.
+
+**Read as administrator** on the Apps page fills them in. It asks for your password the same
+way as above, then runs a small script as root that only reads `/proc`: each second Task
+Center asks it for the disk counters (`/proc/<pid>/io`), the program files (`/proc/<pid>/exe`)
+and, on AMD and Intel graphics, the graphics handles (`/proc/<pid>/fdinfo`). The dialog shows
+the whole script. Click the button again to stop it; it also ends when Task Center closes.
+It isn't remembered, so the next start asks again.

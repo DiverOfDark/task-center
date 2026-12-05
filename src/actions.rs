@@ -100,6 +100,8 @@ pub enum Then {
     Smart(String),
     /// the command is dmidecode: turn its output into the memory slots
     Slots,
+    /// the command is the root reader (crate::root): keep it running
+    RootReader,
 }
 
 /// Sends `sig` to every pid that still is the same process. Gone processes are
@@ -310,6 +312,10 @@ fn run_as_root(e: &Elevate, prefix: &[&str]) -> Msg {
             },
             Err(err) => Msg::Toast(format!("Could not {}: {err}", e.what)),
         },
+        Then::RootReader => Msg::Toast(match crate::root::start(prefix) {
+            Ok(()) => "Showing all processes' details, read as administrator".into(),
+            Err(err) => format!("Could not {}: {err}", e.what),
+        }),
         Then::Smart(disk) => match run_stdout(&a) {
             Ok(out) => match crate::health::from_smartctl(&out) {
                 Some(h) => Msg::Health(disk.clone(), h),
@@ -350,6 +356,29 @@ pub fn read_smart(disk: String, pending: &Pending, tx: Sender<Msg>, wake: impl F
             done: String::new(),
             error: None,
             then: Then::Smart(disk),
+        };
+        let toast = elevate(e, &tx);
+        drop(busy);
+        if let Some(t) = toast {
+            let _ = tx.send(Msg::Toast(t));
+        }
+        wake();
+    });
+}
+
+/// Starts reading other users' processes' details as root (crate::root).
+pub fn read_as_root(pending: &Pending, tx: Sender<Msg>, wake: impl Fn() + Send + 'static) {
+    let busy = pending.begin("root", "Reading all processes as administrator…".into());
+    wake();
+    std::thread::spawn(move || {
+        let e = Elevate {
+            key: "root".into(),
+            progress: "Reading all processes".into(),
+            what: "read the disk use and program of other users' processes".into(),
+            argv: crate::root::argv(),
+            done: String::new(),
+            error: None,
+            then: Then::RootReader,
         };
         let toast = elevate(e, &tx);
         drop(busy);

@@ -8,6 +8,7 @@ mod graph;
 mod health;
 mod icons;
 mod perf;
+mod root;
 mod services;
 mod sys;
 mod update;

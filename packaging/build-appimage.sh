@@ -10,7 +10,7 @@ OUT="${2:-$ROOT/dist}"
 ARCH="${ARCH:-$(uname -m)}"
 NAME="Task_Center-$ARCH.AppImage"
 TOOLS="${TOOLS_DIR:-$ROOT/target/appimage-tools}"
-APPIMAGETOOL_VERSION="${APPIMAGETOOL_VERSION:-1.9.0}"
+APPIMAGETOOL_VERSION="${APPIMAGETOOL_VERSION:-1.9.1}"
 
 [ -x "$BIN" ] || { echo "no binary at $BIN (run cargo build --release)" >&2; exit 1; }
 mkdir -p "$OUT"

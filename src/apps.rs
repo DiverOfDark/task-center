@@ -241,6 +241,12 @@ pub struct Apps {
     pin: Option<(String, usize)>,
     /// the list's scroll offset last frame
     scroll_y: f32,
+    /// (key, name) of the row the list is scoped into: only it and what is below it show
+    scope: Option<(String, String)>,
+    /// rows closed while scoped; everything else below the scoped row is open
+    scope_closed: HashSet<String>,
+    /// a row to scroll to next frame
+    reveal: Option<String>,
 }
 
 /// What the Apps tab remembers between runs.
@@ -308,6 +314,9 @@ impl Apps {
             details: None,
             pin: None,
             scroll_y: 0.0,
+            scope: None,
+            scope_closed: HashSet::new(),
+            reveal: None,
         }
     }
 
@@ -642,6 +651,58 @@ impl Apps {
         f(&self.roots, key)
     }
 
+    /// the keys of the rows above `key`, outermost first
+    fn ancestors(&self, key: &str) -> Option<Vec<String>> {
+        fn f(nodes: &[Node], key: &str) -> Option<Vec<String>> {
+            for n in nodes {
+                if n.key == key {
+                    return Some(vec![]);
+                }
+                if let Some(mut path) = f(&n.children, key) {
+                    path.insert(0, n.key.clone());
+                    return Some(path);
+                }
+            }
+            None
+        }
+        f(&self.roots, key)
+    }
+
+    fn is_open(&self, key: &str) -> bool {
+        if self.scope.is_some() { !self.scope_closed.contains(key) } else { self.expanded.contains(key) }
+    }
+
+    fn set_open(&mut self, key: &str, open: bool) {
+        match (self.scope.is_some(), open) {
+            (true, true) => self.scope_closed.remove(key),
+            (true, false) => self.scope_closed.insert(key.to_string()),
+            (false, true) => self.expanded.insert(key.to_string()),
+            (false, false) => self.expanded.remove(key),
+        };
+    }
+
+    /// Shows only `key`'s row and everything below it, all open.
+    fn enter_scope(&mut self, key: &str) {
+        let Some(n) = self.find(key) else { return };
+        self.scope = Some((key.to_string(), n.name.clone()));
+        self.scope_closed.clear();
+        self.selected = Some(key.to_string());
+        self.reveal = Some(key.to_string());
+        self.pin = None;
+    }
+
+    /// Back to the whole list, with the row that was scoped into shown and selected.
+    fn leave_scope(&mut self) {
+        let Some((key, _)) = self.scope.take() else { return };
+        self.scope_closed.clear();
+        if let Some(path) = self.ancestors(&key) {
+            self.expanded.extend(path);
+            self.selected = Some(key.clone());
+            self.reveal = Some(key);
+        }
+        self.pin = None;
+    }
+
     fn flatten(&self, filter: &str) -> Vec<Flat> {
         let mut out = vec![];
         let q = filter.trim().to_lowercase();
@@ -665,7 +726,7 @@ impl Apps {
             nodes: &[Node],
             depth: usize,
             out: &mut Vec<Flat>,
-            ex: &HashSet<String>,
+            open: &dyn Fn(&str) -> bool,
             q: &str,
             sort: SortCol,
             desc: bool,
@@ -698,12 +759,17 @@ impl Apps {
                     tip: n.tip.clone(),
                 });
                 // while searching, open everything that matches
-                if !n.children.is_empty() && (ex.contains(&n.key) || !q.is_empty()) {
-                    walk(&n.children, depth + 1, out, ex, q, sort, desc);
+                if !n.children.is_empty() && (open(&n.key) || !q.is_empty()) {
+                    walk(&n.children, depth + 1, out, open, q, sort, desc);
                 }
             }
         }
-        walk(&self.roots, 0, &mut out, &self.expanded, &q, sort, desc);
+        // scoped: the scoped row is the only one at the top
+        let nodes = match &self.scope {
+            Some((key, _)) => self.find(key).map(std::slice::from_ref).unwrap_or(&[]),
+            None => &self.roots,
+        };
+        walk(nodes, 0, &mut out, &|k| self.is_open(k), &q, sort, desc);
         out
     }
 
@@ -739,6 +805,21 @@ impl Apps {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, s: &Arc<Snapshot>, filter: &str, ctx: &Ctx) {
+        // the scoped row's processes have all ended
+        if let Some((key, name)) = self.scope.clone()
+            && self.find(&key).is_none()
+        {
+            self.scope = None;
+            self.scope_closed.clear();
+            self.pin = None;
+            ctx.toast(format!("{name} has ended"));
+        }
+        if self.scope.is_some()
+            && !ui.ctx().egui_wants_keyboard_input()
+            && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            self.leave_scope();
+        }
         let selected_node = self.selected.as_ref().and_then(|k| self.find(k)).cloned();
         let can_act = selected_node.as_ref().map(|n| n.kind != Kind::Group).unwrap_or(false);
         let stopped = selected_node.as_ref().map(|n| n.stopped()).unwrap_or(false);
@@ -766,14 +847,34 @@ impl Apps {
 
         egui::Frame::new().inner_margin(egui::Margin { left: 20, right: 20, top: 12, bottom: 8 }).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let n = self.n_apps;
-                    ui.label(RichText::new(format!("{n} Running App{}", if n == 1 { "" } else { "s" })).font(FontId::new(22.0, heavy())));
-                    let c = self.n_containers;
-                    let extra = if c > 0 { format!(" · {c} container{}", if c == 1 { "" } else { "s" }) } else { String::new() };
-                    ui.label(RichText::new(format!("{} running processes{extra}", self.n_procs)).color(dim(ui)));
-                });
+                let scoped = self.scope.as_ref().and_then(|(k, _)| self.find(k));
+                if let Some(n) = scoped {
+                    let back = icons::button(ui, Icon::ChevronLeft, "All processes", true).on_hover_text("Back to the whole list (Esc)");
+                    ui.add_space(6.0);
+                    let title = n.name.clone();
+                    let count = n.pids.len().max(1);
+                    let what = match &n.proc {
+                        Some(p) => format!("PID {}  ·  {count} process{}", p.pid, if count == 1 { "" } else { "es" }),
+                        None => format!("{count} process{}", if count == 1 { "" } else { "es" }),
+                    };
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.add(egui::Label::new(RichText::new(title).font(FontId::new(22.0, heavy()))).truncate());
+                        ui.label(RichText::new(what).color(dim(ui)));
+                    });
+                    if back.clicked() {
+                        self.leave_scope();
+                    }
+                } else {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let n = self.n_apps;
+                        ui.label(RichText::new(format!("{n} Running App{}", if n == 1 { "" } else { "s" })).font(FontId::new(22.0, heavy())));
+                        let c = self.n_containers;
+                        let extra = if c > 0 { format!(" · {c} container{}", if c == 1 { "" } else { "s" }) } else { String::new() };
+                        ui.label(RichText::new(format!("{} running processes{extra}", self.n_procs)).color(dim(ui)));
+                    });
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icons::button(ui, Icon::Info, "Details", can_act).clicked() {
                         self.details = self.selected.clone();
@@ -789,7 +890,21 @@ impl Apps {
                         self.act("stop", ctx);
                     }
                     if icons::button(ui, Icon::Collapse, "Collapse all", true).clicked() {
-                        self.expanded.retain(|k| GROUPS.contains(&k.as_str()));
+                        match self.scope.as_ref().and_then(|(k, _)| self.find(k)) {
+                            // close everything below the scoped row
+                            Some(n) => {
+                                fn closed(nodes: &[Node], out: &mut HashSet<String>) {
+                                    for c in nodes.iter().filter(|c| !c.children.is_empty()) {
+                                        out.insert(c.key.clone());
+                                        closed(&c.children, out);
+                                    }
+                                }
+                                let mut out = HashSet::new();
+                                closed(&n.children, &mut out);
+                                self.scope_closed = out;
+                            }
+                            None => self.expanded.retain(|k| GROUPS.contains(&k.as_str())),
+                        }
                     }
                     // other users' disk use, program and graphics use can only be read by root
                     let on = crate::root::active();
@@ -821,7 +936,7 @@ impl Apps {
         let mut menu_row: Option<String> = None;
         let mut hovered_row: Option<String> = None;
         // arrow keys move the selection, Left/Right close/open a row, Enter shows details
-        let mut scroll_to = None;
+        let mut scroll_to = self.reveal.take().and_then(|k| flat.iter().position(|f| f.key == k));
         if !ui.ctx().egui_wants_keyboard_input() && !flat.is_empty() {
             let (up, down, left, right, enter) = ui.ctx().input_mut(|i| {
                 (
@@ -846,16 +961,14 @@ impl Apps {
             if let Some(i) = cur {
                 let f = &flat[i];
                 if right && f.has_children {
-                    self.expanded.insert(f.key.clone());
+                    self.set_open(&f.key, true);
                 }
                 if left {
-                    self.expanded.remove(&f.key);
+                    self.set_open(&f.key, false);
                 }
                 if enter {
                     if f.kind == Kind::Group {
-                        if !self.expanded.remove(&f.key) {
-                            self.expanded.insert(f.key.clone());
-                        }
+                        self.set_open(&f.key, !self.is_open(&f.key));
                     } else {
                         self.details = Some(f.key.clone());
                     }
@@ -918,6 +1031,7 @@ impl Apps {
                 let mut select: Option<String> = None;
                 let mut open: Option<String> = None;
                 let mut action: Option<&'static str> = None;
+                let mut scope_into: Option<String> = None;
                 let scroll = table
                     .header(40.0, |mut row| {
                         for (i, (col, title, extra)) in headers.iter().enumerate() {
@@ -946,7 +1060,7 @@ impl Apps {
                             row.col(|ui| {
                                 ui.add_space(f.depth as f32 * 18.0);
                                 if f.has_children {
-                                    let open_now = self.expanded.contains(&f.key) || !filter.is_empty();
+                                    let open_now = self.is_open(&f.key) || !filter.is_empty();
                                     let c = dim(ui);
                                     let r = icons::small(ui, if open_now { Icon::ChevronDown } else { Icon::ChevronRight }, c);
                                     if r.clicked() {
@@ -1051,15 +1165,24 @@ impl Apps {
                                         open = Some(f.key.clone());
                                         ui.close();
                                     }
+                                    let here = self.scope.as_ref().is_some_and(|(k, _)| *k == f.key);
+                                    if f.has_children && !here {
+                                        ui.separator();
+                                        if ui.button("Scope into").on_hover_text("Show only this and what is below it").clicked() {
+                                            scope_into = Some(f.key.clone());
+                                            ui.close();
+                                        }
+                                    }
                                 });
                             }
                         });
                     });
                 self.scroll_y = scroll.state.clamped_offset().y;
                 if let Some(k) = toggle {
-                    if !self.expanded.remove(&k) {
-                        self.expanded.insert(k);
-                    }
+                    self.set_open(&k, !self.is_open(&k));
+                }
+                if let Some(k) = scope_into {
+                    self.enter_scope(&k);
                 }
                 if let Some(k) = select {
                     self.selected = Some(k);
@@ -1260,6 +1383,15 @@ mod tests {
         None
     }
 
+    impl Apps {
+        fn find_pid(&self, pid: i32) -> String {
+            fn f(nodes: &[Node], pid: i32) -> Option<String> {
+                nodes.iter().find_map(|n| if n.kind == Kind::Proc && n.pid == pid { Some(n.key.clone()) } else { f(&n.children, pid) })
+            }
+            f(&self.roots, pid).unwrap()
+        }
+    }
+
     #[test]
     fn what_an_app_started_belongs_to_it() {
         let mut editor = proc(100, 10, "editor");
@@ -1358,6 +1490,34 @@ mod tests {
         assert_eq!(fmt_age(3.0 * 3600.0), "3 h");
         assert_eq!(fmt_age(86400.0), "1 day");
         assert_eq!(fmt_age(23.0 * 86400.0), "3 weeks");
+    }
+
+    #[test]
+    fn scoping_shows_only_a_subtree_all_open() {
+        let procs = vec![
+            proc(1, 0, "systemd"),
+            proc(200, 1, "daemon"),
+            proc(201, 200, "worker"),
+            proc(202, 201, "helper"),
+            proc(300, 1, "other"),
+        ];
+        let mut apps = Apps::new(vec![]);
+        apps.ingest(&Snapshot { procs, ..Default::default() });
+        let key = apps.find_pid(200);
+        apps.enter_scope(&key);
+        let names = |apps: &Apps, q: &str| apps.flatten(q).iter().map(|f| format!("{}{}", " ".repeat(f.depth), f.name)).collect::<Vec<_>>();
+        assert_eq!(names(&apps, ""), ["daemon", " worker", "  helper"]);
+        assert_eq!(names(&apps, "helper"), ["daemon", " worker", "  helper"]);
+        // closing a row while scoped leaves the whole list's open rows alone
+        let worker = apps.find_pid(201);
+        apps.set_open(&worker, false);
+        assert_eq!(names(&apps, ""), ["daemon", " worker"]);
+        assert!(!apps.expanded.contains(&worker));
+        apps.leave_scope();
+        let all = names(&apps, "");
+        assert!(all.contains(&" daemon".to_string()) && all.contains(&" other".to_string()), "{all:?}");
+        // back in the whole list, the scoped row is shown and selected
+        assert_eq!(apps.selected.as_deref(), Some(key.as_str()));
     }
 
     /// Where this test's own process is shown: `cargo test -- --ignored --nocapture where_am_i`.

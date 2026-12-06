@@ -9,6 +9,7 @@ pub enum Icon {
     Menu,
     ChevronRight,
     ChevronDown,
+    ChevronLeft,
     Stop,
     Close,
     Pause,
@@ -48,6 +49,9 @@ pub fn paint(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::ChevronRight => {
             p.add(Shape::line(vec![at(-2.0, -4.5), at(2.5, 0.0), at(-2.0, 4.5)], st));
+        }
+        Icon::ChevronLeft => {
+            p.add(Shape::line(vec![at(2.0, -4.5), at(-2.5, 0.0), at(2.0, 4.5)], st));
         }
         Icon::ChevronDown => {
             p.add(Shape::line(vec![at(-4.5, -2.0), at(0.0, 2.5), at(4.5, -2.0)], st));

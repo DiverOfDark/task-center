@@ -3288,7 +3288,7 @@ dependencies = [
 
 [[package]]
 name = "task-center"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "eframe",
  "egui_extras",

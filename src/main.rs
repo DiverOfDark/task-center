@@ -8,6 +8,7 @@ mod graph;
 mod health;
 mod icons;
 mod perf;
+mod pin;
 mod root;
 mod services;
 mod sys;
@@ -1113,6 +1114,8 @@ fn main() -> eframe::Result {
         self_test();
         return Ok(());
     }
+    // the window has to keep drawing when the computer runs out of memory
+    pin::start();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../data/icon-256.png")).ok();
     let settings = load_settings();
     let mut viewport = egui::ViewportBuilder::default()
